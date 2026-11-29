@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  BTC 双动量每日检测：周一到周五 14:50 跑一次 astock.daily_btc --send。
+
+  和 A 股那支（com.quant.astock-daily）同点触发但互不依赖：
+  - 交易日走「BTC 现价 + 创业板指/国债盘中价」，套双动量模板；
+  - 长假（A 股无报价且距上一个交易日 ≥5 天）改发长假专版：24 自然日动量过线就买入；
+  - 周末/短休市自己跳过，不发信。
+
+  安装：
+    cp scripts/com.quant.astock-daily-btc.plist ~/Library/LaunchAgents/
+    launchctl load  ~/Library/LaunchAgents/com.quant.astock-daily-btc.plist
+  手动试跑一次（只打印不发信）：
+    .venv/bin/python -m astock.daily_btc
+  卸载：
+    launchctl unload ~/Library/LaunchAgents/com.quant.astock-daily-btc.plist
+
+  注意：launchd 只在机器醒着时触发。14:50 睡过去了就不会补跑，
+  当天要补就手动 `python -m astock.daily_btc --send --date YYYY-MM-DD`
+  （补跑时 BTC 用的是当前现价，动量读数仅供对照）。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.quant.astock-daily-btc</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/cq/projects/quant/quantauto/.venv/bin/python</string>
+    <string>-m</string>
+    <string>astock.daily_btc</string>
+    <string>--send</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/cq/projects/quant/quantauto</string>
+
+  <!-- Weekday：1=周一 … 5=周五（0 和 7 都是周日） -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>14</integer><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>14</integer><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>14</integer><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>14</integer><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>14</integer><key>Minute</key><integer>50</integer></dict>
+  </array>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/cq/projects/quant/quantauto/data/astock/daily_btc.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/cq/projects/quant/quantauto/data/astock/daily_btc.err.log</string>
+</dict>
+</plist>

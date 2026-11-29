@@ -18,6 +18,9 @@
 - 异常：`采集失败` 主题的短通知（所有源全挂 / 某条序列缺当日价），并写日志。
   节假日不算异常——各家都会把上一交易日的报价原样返回，日期校验不通过就静默跳过。
 
+发信本身也可能失败（SMTP 超时/被拒），这时日志写 `mail-error`、退出码置 1，
+绝不写 `sent`——否则「没收到信」和「今天没信号」就分不开了。
+
 单源单点故障靠四家兜底（东财日K → 新浪实时 → 东财实时 → 腾讯实时），逐个序列各自降级，
 真实来源会印在正文「数据」一行，避免把备用源的数当成东财的数。第三家是东财自己的实时
 接口：2026-11-24 实测 push2his 日K 整个域名不可达、同家 push2 实时却正常，多留这条
@@ -50,8 +53,10 @@ ROOT = Path(__file__).resolve().parent.parent
 LOG_PATH = ROOT / "data" / "astock" / "daily_log.txt"
 
 # 邮件里用短名：「纳指ETF场内价」这种口径名留给页面，正文越短越好扫
-SHORT = {"sz.399006": "创业板指", "513100_PX": "纳指ETF", "sh.000012": "国债指数"}
+SHORT = {"sz.399006": "创业板指", "513100_PX": "纳指ETF", "sh.000012": "国债指数", "BTC": "BTC"}
 PRIMARY_SOURCE = "东财日K"      # _sources() 的第一家；正文据此判断要不要标备用源
+# 池外行情源：BTC 现价本来就只能来自 OKX，不能被当成「东财不可用」
+EXTERNAL_SOURCES = {"OKX"}
 
 # 14:50 抓到的盘中价 vs 收盘价，逐日累积成对照表
 COMPARE_PATH = ROOT / "data" / "astock" / "intraday_compare.csv"
@@ -66,6 +71,22 @@ SNAPSHOT_DEADLINE = pd.Timestamp("15:00").time()   # 之后跑的这次已经是
 
 def _name(code: str) -> str:
     return SHORT.get(code) or data.SERIES.get(code, {}).get("name", code)
+
+
+def _pool_entry(code: str) -> str:
+    """池内标的的展示形式「名称 代码」；BTC 这类名即代码的不重复写两遍。"""
+    name = _name(code)
+    return code if name == code else f"{name} {code}"
+
+
+def _mail_prefix(pc: momentum.Pool) -> str:
+    """邮件主题/标题的前缀：A 股沿用「双动量」，其他池用自己的名字。"""
+    return "双动量" if pc.key == "ashare" else pc.label
+
+
+def _headline(pc: momentum.Pool) -> str:
+    """正文大标题：A 股保持「双动量轮动」，BTC 直接用池名。"""
+    return "双动量轮动" if pc.key == "ashare" else pc.label
 
 
 def log(line: str, path: str | Path = LOG_PATH, now: pd.Timestamp | None = None) -> None:
@@ -195,16 +216,17 @@ def overlay(closes: pd.DataFrame, today: str, prices: dict[str, float]) -> pd.Da
 # ---------------- 信号 ----------------
 
 def _recent(dates: pd.DatetimeIndex, prices: np.ndarray, holds: np.ndarray, cost_rate: float,
-            limit: int = 10) -> list[dict]:
+            limit: int = 10, pool: momentum.Pool | None = None) -> list[dict]:
     """最近 limit 段持仓（新→旧）。段口径直接复用 momentum.episodes，保证和页面逐笔一致。
 
     末段是当前持仓（closed=False）：开仓价到今日盘中价，只收了开仓成本，所以那段收益
     是浮动收益，正文里要标「浮盈/浮亏」而不是已实现。
     """
-    held = momentum.held_columns(holds)
+    pc = pool or momentum.ASHARE
+    held = momentum.held_columns(holds, pc)
     net, _ = momentum.net_returns(prices, held, cost_rate)
     nav = 100.0 * np.cumprod(1.0 + net)
-    _, segments, _ = momentum.episodes(dates, prices, holds, nav, cost_rate, 0)
+    _, segments, _ = momentum.episodes(dates, prices, holds, nav, cost_rate, 0, pc)
     return [{
         "open": item["open_date"], "close": item["close_date"],
         "code": item["code"], "name": _name(item["code"]),
@@ -214,19 +236,28 @@ def _recent(dates: pd.DatetimeIndex, prices: np.ndarray, holds: np.ndarray, cost
     } for item in reversed(segments[-limit:])]
 
 
-def detect(closes: pd.DataFrame, window: int = momentum.WINDOW, entry: float = momentum.ENTRY,
-           exit_threshold: float = momentum.EXIT,
-           cost_rate: float = momentum.COST_PER_SIDE) -> dict:
-    """复用回测的同一套规则算末两日的目标持仓：今天该持什么、跟昨天比换没换。"""
-    prices = closes[momentum.ALL_CODES].to_numpy(dtype=float)
+def detect(closes: pd.DataFrame, window: int | None = None, entry: float | None = None,
+           exit_threshold: float | None = None,
+           cost_rate: float = momentum.COST_PER_SIDE,
+           pool: momentum.Pool | None = None) -> dict:
+    """复用回测的同一套规则算末两日的目标持仓：今天该持什么、跟昨天比换没换。
+
+    pool 决定池内标的与空仓替代；参数为空时取该池默认值（A 股 20/3.45%/1.05%，
+    BTC 24/9.5%/2.6%）。
+    """
+    pc = pool or momentum.ASHARE
+    window = pc.window if window is None else int(window)
+    entry = pc.entry if entry is None else float(entry)
+    exit_threshold = pc.exit_threshold if exit_threshold is None else float(exit_threshold)
+    prices = closes[pc.all_codes].to_numpy(dtype=float)
     dates = closes.index
     if len(dates) <= window + 1:
         raise ValueError(f"共同交易日不足 {window + 2} 天，无法判定")
     rets = momentum.momentum_returns(prices, window)
-    holds = momentum.target_index(prices, window, entry, exit_threshold)
+    holds = momentum.target_index(prices, window, entry, exit_threshold, pc)
 
     def label(idx: int) -> tuple[str, str]:
-        code = momentum.ALL_CODES[idx] if idx >= 0 else momentum.BOND
+        code = pc.all_codes[idx] if idx >= 0 else pc.bond
         return code, _name(code)
 
     target_code, target = label(int(holds[-1]))
@@ -240,7 +271,7 @@ def detect(closes: pd.DataFrame, window: int = momentum.WINDOW, entry: float = m
                        "to": label(int(holds[at]))[1]}
 
     reads = {}
-    for col, code in enumerate(momentum.POOL):
+    for col, code in enumerate(pc.pool):
         value = float(rets[-1, col])
         reads[code] = {
             "return": value,
@@ -253,7 +284,7 @@ def detect(closes: pd.DataFrame, window: int = momentum.WINDOW, entry: float = m
         "switched": bool(holds[-1] != holds[-2]),
         "reads": reads,
         "last_switch": last_switch,
-        "recent": _recent(dates, prices, holds, cost_rate),
+        "recent": _recent(dates, prices, holds, cost_rate, pool=pc),
         "window": int(window), "entry": float(entry), "exit_threshold": float(exit_threshold),
     }
 
@@ -341,7 +372,7 @@ def _source_note(sources: dict[str, str] | None) -> str:
         text = f"{names.pop()}（{detail}）"
     else:
         text = " · ".join(f"{_name(code)} {name}" for code, name in pairs)
-    if any(name != PRIMARY_SOURCE for _, name in pairs):
+    if any(name != PRIMARY_SOURCE and name not in EXTERNAL_SOURCES for _, name in pairs):
         text += f"；{PRIMARY_SOURCE} 不可用，已切备用源"
     return text
 
@@ -442,7 +473,8 @@ def compare_summary(path: str | Path | None = None, window: int = 20) -> dict | 
 
 def render(signal: dict, cost_bp: float, fetched_at: str,
            sources: dict[str, str] | None = None,
-           compare: dict | None = None) -> tuple[str, str]:
+           compare: dict | None = None,
+           pool: momentum.Pool | None = None) -> tuple[str, str]:
     """纯文本正文（HTML 不可用时的兜底）：先给结论，再给阈值余量，最后是最近十次交易。
 
     - 标题行直接带数据源：这一版的数是新浪还是东财日K，一眼要能看到；
@@ -453,17 +485,18 @@ def render(signal: dict, cost_bp: float, fetched_at: str,
     - 不换仓时不写「国债指数 → 国债指数」，改成当前位置与已持有几个交易日；
     - 天数一律注明「交易日」，段长来自下标差，不是自然日。
     """
+    pc = pool or momentum.ASHARE
     verdict = "换仓" if signal["switched"] else "维持"
-    subject = f"双动量 {signal['date']} {verdict}·{signal['target']}"
+    subject = f"{_mail_prefix(pc)} {signal['date']} {verdict}·{signal['target']}"
     recent = signal.get("recent") or []
     holding = _holding(signal)
-    title = f"双动量轮动 · {signal['date']} {fetched_at}（盘中估算，非收盘价）"
+    title = f"{_headline(pc)} · {signal['date']} {fetched_at}（盘中估算，非收盘价）"
     src = _source_short(sources)
     if src:
         title += f" · 数据源 {src}"
     lines = [
         title,
-        "池  " + " · ".join(f"{_name(code)} {code}" for code in momentum.ALL_CODES),
+        "池  " + " · ".join(_pool_entry(code) for code in pc.all_codes),
         "",
         f"结论  {verdict} {signal['target']}（{signal['target_code']}）",
     ]
@@ -519,20 +552,26 @@ RULE = "#eaeef2"
 
 def render_html(signal: dict, cost_bp: float, fetched_at: str,
                 sources: dict[str, str] | None = None,
-                compare: dict | None = None) -> str:
+                compare: dict | None = None,
+                pool: momentum.Pool | None = None) -> str:
     """HTML 正文（手机优先）：纯文本那套空格对齐在比例字体里会塌、长行折行还会拆词，
     所以列对齐交给表格，交易清单拆成「标的一行 + 区间一行」的两行卡片，
     行内一律 nowrap，不依赖字体也不依赖视口宽度。
     """
+    pc = pool or momentum.ASHARE
     verdict = "换仓" if signal["switched"] else "维持"
     holding = _holding(signal)
     rows = _trade_rows(signal.get("recent") or [])
     esc = html.escape
 
-    pool = "".join(
-        f'<span style="display:inline-block;white-space:nowrap;margin:0 12px 2px 0">'
-        f'{esc(_name(code))} <span style="color:{GREY}">{esc(code)}</span></span>'
-        for code in momentum.ALL_CODES)
+    def entry(code: str) -> str:
+        # 灰字标代码方便对照行情软件；BTC 这种名称即代码的别再写一遍
+        name = _name(code)
+        tick = "" if name == code else f' <span style="color:{GREY}">{esc(code)}</span>'
+        return ('<span style="display:inline-block;white-space:nowrap;margin:0 12px 2px 0">'
+                f'{esc(name)}{tick}</span>')
+
+    pool_html = "".join(entry(code) for code in pc.all_codes)
 
     reads = "".join(
         f'<tr><td style="padding:7px 0 0">{esc(row["name"])}</td>'
@@ -581,10 +620,10 @@ def render_html(signal: dict, cost_bp: float, fetched_at: str,
 
     return (
         f'<div style="font:14px/1.65 {HTML_FONT};color:#1f2328;max-width:480px">'
-        f'<div style="font-size:17px;font-weight:600">双动量轮动 · {esc(signal["date"])} '
+        f'<div style="font-size:17px;font-weight:600">{esc(_headline(pc))} · {esc(signal["date"])} '
         f'{esc(fetched_at)}</div>'
         f'<div style="color:{GREY};font-size:12px;margin-top:2px">{esc(subtitle)}</div>'
-        f'<div style="color:{INK2};font-size:12px;line-height:1.9;margin-top:6px">{pool}</div>'
+        f'<div style="color:{INK2};font-size:12px;line-height:1.9;margin-top:6px">{pool_html}</div>'
 
         f'<div style="margin-top:18px;font-size:20px;font-weight:600;line-height:1.35">'
         f'{esc(verdict)} {esc(signal["target"])}'
@@ -610,11 +649,13 @@ def render_html(signal: dict, cost_bp: float, fetched_at: str,
     )
 
 
-def render_failure(today: str, reason: str, detail: str, fetched_at: str) -> tuple[str, str]:
+def render_failure(today: str, reason: str, detail: str, fetched_at: str,
+                   pool: momentum.Pool | None = None) -> tuple[str, str]:
     """取不到数时的通知：宁可多发一封，也不能让「没收到信」被当成「今天没信号」。"""
-    subject = f"双动量 {today} 采集失败"
+    pc = pool or momentum.ASHARE
+    subject = f"{_mail_prefix(pc)} {today} 采集失败"
     lines = [
-        f"双动量轮动 · {today} {fetched_at}",
+        f"{_headline(pc)} · {today} {fetched_at}",
         "",
         "结论  今日未判定",
         f"原因  {reason}",
@@ -637,7 +678,26 @@ def default_mailer(subject: str, body: str, html_body: str | None = None) -> Non
         sys.path.insert(0, root)
     from send_email import send_email as send  # 刻意延迟，避免离线时拉 SMTP 配置
 
-    send(subject, body, html_body)
+    # astock 靠返回值判断发没发出去，必须让它把失败扔上来
+    send(subject, body, html_body, raise_on_error=True)
+
+
+def send_mail(subject: str, body: str, html_body: str | None = None, *,
+              mailer=None) -> str | None:
+    """发信；失败返回错误描述而不是抛，由调用方记 mail-error。
+
+    这里一旦吞掉异常就会写出 `sent ...`，那就把「没收到信」和「今天没信号」混成
+    一件事了——所以失败必须变成返回值，让日志与返回值都说实话。
+    """
+    try:
+        target = mailer or default_mailer
+        if html_body is None:
+            target(subject, body)
+        else:
+            target(subject, body, html_body)
+    except Exception as exc:                       # noqa: BLE001 —— smtplib/ssl/socket 异常族不统一
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 REASON_TEXT = {"fetch-error": "所有源都连不上", "incomplete": "部分序列取不到当日价"}
@@ -648,10 +708,13 @@ def _notify(reason: str, detail: str, today: str, now: pd.Timestamp, *, send: bo
     """把「今天没判定出来」这件事发出去：没有这封信，沉默就会被误读成没有信号。"""
     subject, body = render_failure(today, REASON_TEXT.get(reason, reason), detail,
                                    now.strftime("%H:%M"))
-    if send:
-        (mailer or default_mailer)(subject, body)
-    log(f"{'notice' if send else 'dry-run-notice'} {subject}", log_path, now)
-    return {"sent": bool(send), "reason": reason, "date": today, "subject": subject, "body": body}
+    error = send_mail(subject, body, mailer=mailer) if send else None
+    if error:
+        log(f"mail-error {today} {error}", log_path, now)
+    else:
+        log(f"{'notice' if send else 'dry-run-notice'} {subject}", log_path, now)
+    return {"sent": bool(send) and not error, "reason": "mail-error" if error else reason,
+            "date": today, "subject": subject, "body": body}
 
 
 def run(*, send: bool = False, write: bool = False, today: str | None = None,
@@ -715,7 +778,11 @@ def run(*, send: bool = False, write: bool = False, today: str | None = None,
     html_body = render_html(signal, cost_bp, now.strftime("%H:%M"), trace, compare)
 
     if send:
-        (mailer or default_mailer)(subject, body, html_body)
+        error = send_mail(subject, body, html_body, mailer=mailer)
+        if error:
+            log(f"mail-error {today} {error}", log_path, now)
+            return {"sent": False, "reason": "mail-error", "date": today,
+                    "subject": subject, "body": body, "html": html_body, "signal": signal}
         used = f" src={','.join(sorted(set(trace.values())))}" if trace else ""
         log(f"sent {subject}{used}", log_path, now)
     else:
@@ -765,7 +832,7 @@ def main(argv: list[str] | None = None) -> int:
     print(result["subject"])
     print()
     print(result["body"])
-    return 1 if result["reason"] in REASON_TEXT else 0
+    return 1 if result["reason"] in REASON_TEXT or result["reason"] == "mail-error" else 0
 
 
 if __name__ == "__main__":

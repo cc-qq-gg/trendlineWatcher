@@ -245,6 +245,50 @@ def test_run_refuses_to_send_on_partial_data(book, tmp_path, monkeypatch):
     assert "incomplete" in (tmp_path / "log.txt").read_text(encoding="utf-8")
 
 
+def test_mail_failure_is_not_logged_as_sent(book, tmp_path, monkeypatch):
+    """发信失败却记 sent，等于「没收到信」和「今天没信号」分不开。"""
+    prices = live_prices(book, spike=(momentum.POOL[0], 1.12))
+    monkeypatch.setattr(daily, "fetch_today", lambda codes, today, trace=None: prices)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("邮件发送失败（重试 3 次）：timed out")
+
+    result = daily.run(today="2026-11-24", path=book, log_path=tmp_path / "log.txt",
+                       send=True, mailer=broken)
+
+    log_text = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert result["sent"] is False and result["reason"] == "mail-error"
+    assert "mail-error" in log_text and "sent " not in log_text
+    assert "结论" in result["body"], "正文要留着，手动补跑时能直接看到本该发什么"
+
+
+def test_a_failure_notice_that_cannot_be_sent_is_mail_error(book, tmp_path, monkeypatch):
+    """「采集失败」这封信本身发不出去时，也不能记成 notice。"""
+    def boom(codes, today, trace=None):
+        raise RuntimeError("ProxyError: Unable to connect to proxy")
+
+    monkeypatch.setattr(daily, "fetch_today", boom)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("邮件发送失败（重试 3 次）：timed out")
+
+    result = daily.run(today="2026-11-24", path=book, log_path=tmp_path / "log.txt",
+                       send=True, mailer=broken)
+
+    log_text = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert result["sent"] is False and result["reason"] == "mail-error"
+    assert "mail-error" in log_text and "notice" not in log_text
+
+
+def test_main_exits_non_zero_when_the_mail_did_not_go_out(monkeypatch):
+    """launchd/pm2 只认退出码：邮件没发出去，退出码必须是 1。"""
+    monkeypatch.setattr(daily, "run", lambda **kw: {
+        "sent": False, "reason": "mail-error", "date": "2026-11-24",
+        "subject": "双动量 2026-11-24 换仓·纳指ETF", "body": "正文"})
+
+    assert daily.main(["--date", "2026-11-24"]) == 1
+
+
 # ---------------- 多源兜底 ----------------
 
 def test_fetch_today_falls_back_to_sina_when_eastmoney_raises(monkeypatch):

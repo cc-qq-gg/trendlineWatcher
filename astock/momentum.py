@@ -55,14 +55,22 @@ BTC_ENTRY = 0.095
 BTC_EXIT = 0.026
 BTC_START = "2019-01-02"                    # BTC 现货 5 分钟线起点
 BTC_SPAN_YEARS = (1, 3, 5, 0)               # 样本只有 7 年，10 年档与「全部」重合，去掉
+HOLIDAY_MIN_GAP_DAYS = 4                    # 相邻交易日间隔≥N 个自然日算长假（4 = 休市≥3 天；普通周末 3 不算）
+HOLIDAY_USDT_YIELD = 0.03                   # 长假空仓现金的年化（bigA 口径，实盘按货币基金）
+HOLIDAY_NATURAL_WINDOW = 24                 # 假期内动量回看天数：自然日，不是交易日
 
 BTC_PRESETS = {
-    "top1": {"label": "总收益第 1", "window": 24, "entry": 0.095, "exit_threshold": 0.026,
-             "note": "50388 组宽网格按区间总收益排序第 1（收盘口径）"},
-    "top2": {"label": "总收益第 2", "window": 24, "entry": 0.095, "exit_threshold": 0.022,
-             "note": "同上网格第 2，破位更敏感"},
-    "top3": {"label": "总收益第 3", "window": 24, "entry": 0.095, "exit_threshold": 0.034,
-             "note": "同上网格第 3，破位更宽容"},
+    "baseline": {
+        "label": "基础版", "window": 24, "entry": 0.095, "exit_threshold": 0.026,
+        "variant": "baseline",
+        "note": "24 日涨幅二选一（BTC / 创业板指），空仓持国债指数；A 股收盘口径，长假不干预",
+    },
+    "o1e24": {
+        "label": "非交易日 BTC 动量", "window": 24, "entry": 0.095, "exit_threshold": 0.026,
+        "variant": "o1e24", "holiday_window": HOLIDAY_NATURAL_WINDOW,
+        "note": (f"基础版 + 长假补丁：A 股休市≥{HOLIDAY_MIN_GAP_DAYS}天时按 {HOLIDAY_NATURAL_WINDOW} 自然日"
+                 " BTC 动量只开仓不卖出，创业板持仓锁定；空仓按 USDT 3% 计息"),
+    },
 }
 
 COST_PER_SIDE = 0.0004
@@ -211,6 +219,179 @@ def net_returns(prices: np.ndarray, held: np.ndarray, cost_rate: float) -> tuple
     turnover[swapped & ~both] = 1.0
     turnover[0] = 0.0
     return gross - turnover * cost_rate, turnover
+
+
+# ---------------- 长假补丁 ----------------
+# 复刻 bigA 的「非交易日 BTC 动量」（O1e24）：d0 收盘后 A 股进入长假，假期段按 24 自然日
+# BTC 动量决定是否进场，只开仓不卖出；d0 已持创业板指则整段锁定。d1 的日收益替换为
+# 假期段收益，d1+1 的成本按 |Δ仓位| 修正，其余交易日的持仓与信号完全不动。
+#
+# 成本口径照抄 bigA：start_legs 在「d0 目标变化」时记 2 腿，而主口径里 债券↔BTC 只记 1 腿，
+# 属于 bigA 的已知重复计提；为了两边的净值能逐位对标，这里不改，只在明细里如实展示。
+
+
+def holiday_action(start_pos: float, end_pos: float, switches: int) -> str:
+    """假期内的动作文案，与 bigA._holiday_action 一致。"""
+    if switches == 0:
+        return "不动"
+    if start_pos < 0.5:
+        return "买入持有" if end_pos > 0.5 else "买入后卖出"
+    return "卖出后买回" if end_pos > 0.5 else "卖出"
+
+
+# 补丁动作 → 成交方向：以「假期结束时的净仓位」为准，而不是先买还是先卖
+HOLIDAY_SIDES = {"买入持有": "holiday-buy", "卖出后买回": "holiday-buy",
+                 "买入后卖出": "holiday-sell", "卖出": "holiday-sell"}
+
+
+def holiday_trades(rows: list[dict] | None, since=None,
+                   code: str = BTC_POOL[0]) -> list[dict]:
+    """把长假补丁里真正动过手的那几段转成交易行，混进逐笔明细。
+
+    - 「不动」与「创业板锁定」不是成交，只留在页头摘要的计数里；
+    - 日期记在 d1（节后首日），因为整段收益就是净值里 d1 的那一根；
+    - d1 落在回测窗口之前的不列，否则按 1/3/5 年筛时会冒出窗口外的成交；
+    - 价留 None：假期内的 BTC 成交价不在 A 股日线里，不编一个数。
+    """
+    since = pd.Timestamp(since) if since is not None else None
+    out: list[dict] = []
+    for row in rows or []:
+        side = HOLIDAY_SIDES.get(row.get("action") or "")
+        if side is None or int(row.get("switches") or 0) <= 0:
+            continue
+        if since is not None and pd.Timestamp(row["d1"]) < since:
+            continue
+        out.append({
+            "date": row["d1"],
+            "span": f"{row['d0']} → {row['d1']}",
+            "code": code, "side": side, "action": row["action"],
+            "position": None, "price": None,
+            "btc_gap": _num(float(row.get("btc_gap") or 0.0), 6),
+            "ret": _num(float(row["ret"]), 6),
+        })
+    return out
+
+
+def holiday_overlay(prices: np.ndarray, dates, btc_daily, window: int | None = None,
+                    entry: float | None = None, exit_threshold: float | None = None,
+                    cost_rate: float = COST_PER_SIDE,
+                    pool: Pool | None = None, usdt_yield: float = HOLIDAY_USDT_YIELD,
+                    min_gap_days: int = HOLIDAY_MIN_GAP_DAYS,
+                    natural_window: int = HOLIDAY_NATURAL_WINDOW, two_way: bool = False) -> dict:
+    """全样本日收益 + 长假补丁：返回补丁净收益、基线净收益与逐次长假明细。
+
+    btc_daily 是按自然日索引的 BTC 日线（07:00 UTC 收盘口径）；假期内按自然日 ffill，
+    所以元旦/春节这类「A 股停、币不停」的区间能逐日复利。pairs 只保留
+    d0 ≥ 热身日、d0 ≥ BTC 日线起点、d1 ≤ BTC 日线终点的长假，缺数据不猜。
+
+    参数为空时取池配置的默认值（必须与 run/performance 同口径，否则 base_net 会对不上
+    主回测）。
+    """
+    pc = pool or ASHARE
+    window = pc.window if window is None else int(window)
+    entry = pc.entry if entry is None else float(entry)
+    exit_threshold = pc.exit_threshold if exit_threshold is None else float(exit_threshold)
+    prices = np.asarray(prices, dtype=float)
+    dates = pd.DatetimeIndex(dates)
+    n = len(dates)
+    if n <= window + 1:
+        raise ValueError(f"行情不足，至少需要 {window + 2} 个交易日")
+
+    px = pd.to_numeric(pd.Series(btc_daily), errors="coerce").dropna()
+    if px.empty:
+        raise ValueError("BTC 日线为空")
+    px.index = pd.to_datetime(px.index)
+    px = px.sort_index()
+    px = px[~px.index.duplicated(keep="last")]
+    px = px.reindex(pd.date_range(px.index.min(), px.index.max(), freq="D")).ffill()
+    pct = px.pct_change().fillna(0.0)
+    usdt_day = (1.0 + usdt_yield) ** (1.0 / 365.0) - 1.0
+
+    btc_col = pc.pool.index(BTC_POOL[0])
+    targets = target_index(prices, window, entry, exit_threshold, pc)
+    base_net, _ = net_returns(prices, held_columns(targets, pc), cost_rate)
+
+    warmup = dates[window]
+    gaps = pd.Series(dates, index=dates).diff().dt.days
+    pairs = [(dates[i - 1], dates[i]) for i in range(1, n)
+             if pd.notna(gaps.iloc[i]) and gaps.iloc[i] >= min_gap_days]
+    pairs = [(d0, d1) for d0, d1 in pairs
+             if d0 >= warmup and d0 >= px.index[0] and d1 <= px.index[-1]]
+
+    def run_gap(d0, d1, start_pos: float):
+        """假期逐日推进：先记收益再判动量（收盘信号次日生效）。"""
+        pos, value, switches = float(start_pos), 1.0, 0
+        day = d0 + pd.Timedelta(days=1)
+        while day <= d1:
+            value *= 1.0 + (float(pct.loc[day]) if pos > 0.5 else usdt_day)
+            if day < d1:
+                anchor = day - pd.Timedelta(days=natural_window)
+                if anchor in px.index:
+                    move = float(px.loc[day] / px.loc[anchor]) - 1.0
+                    if pos > 0.5:
+                        if two_way and move < exit_threshold:
+                            pos, switches = 0.0, switches + 1
+                    elif move > entry:
+                        pos, switches = 1.0, switches + 1
+            day += pd.Timedelta(days=1)
+        return value - 1.0, switches, pos
+
+    net = base_net.copy()
+    episodes, states = [], []
+    for d0, d1 in pairs:
+        j = int(dates.get_loc(d1))
+        t0, t1 = int(targets[j - 1]), int(targets[j])
+        prev_t = int(targets[j - 2]) if j >= 2 else pc.bond_col
+        start_pos = 1.0 if t0 == btc_col else 0.0
+        t1_pos = 1.0 if t1 == btc_col else 0.0
+        locked = t0 >= 0 and t0 != btc_col          # d0 持创业板指：不干预
+        base_ret = float(base_net[j])
+        row = {
+            "d0": d0.strftime("%Y-%m-%d"),
+            "d1": d1.strftime("%Y-%m-%d"),
+            "days": int((d1 - d0).days),
+            "asset_code": pc.all_codes[t0] if t0 >= 0 else pc.bond,
+            "asset": pc.all_codes[t0] if t0 >= 0 else "空仓",
+            "btc_gap": float(px.loc[d1] / px.loc[d0] - 1.0),
+            "base": base_ret,
+            "locked": bool(locked),
+        }
+        if locked:
+            row.update({"ret": base_ret, "delta": 0.0, "switches": 0, "action": "创业板锁定"})
+            episodes.append(row)
+            continue
+        gross, switches, end_pos = run_gap(d0, d1, start_pos)
+        start_legs = 0.0 if t0 == prev_t else 2.0
+        end_legs = 0.0 if end_pos == t1_pos else 1.0 + end_pos
+        ret = gross - (start_legs + switches + end_legs) * cost_rate
+        row.update({"ret": ret, "delta": ret - base_ret, "switches": switches,
+                    "action": holiday_action(start_pos, end_pos, switches)})
+        episodes.append(row)
+        states.append({"j": j, "ret": ret, "t0": t0, "t1": t1,
+                       "t1_pos": t1_pos, "end_pos": end_pos})
+
+    for state in states:
+        net[state["j"]] = state["ret"]               # d1 换成整段假期收益
+        if state["j"] + 1 < n:                         # d1+1 修正换手成本
+            base_legs = 0.0 if state["t0"] == state["t1"] else 2.0
+            end_legs = 0.0 if state["end_pos"] == state["t1_pos"] else 1.0 + state["end_pos"]
+            net[state["j"] + 1] += (base_legs - end_legs) * cost_rate
+
+    return {
+        "net": net,
+        "base_net": base_net,
+        "episodes": episodes,
+        "count": len(episodes),
+        "locked": sum(1 for row in episodes if row["locked"]),
+        "triggered": sum(1 for row in episodes if row["switches"] > 0),
+        "window": int(window),
+        "entry": float(entry),
+        "exit_threshold": float(exit_threshold),
+        "cost_rate": float(cost_rate),
+        "usdt_yield": float(usdt_yield),
+        "min_gap_days": int(min_gap_days),
+        "natural_window": int(natural_window),
+    }
 
 
 def metrics(nav: np.ndarray, years: float) -> dict:
@@ -364,7 +545,7 @@ def performance(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None 
                 entry: float | None = None, exit_threshold: float | None = None,
                 cost_rate: float = COST_PER_SIDE,
                 years: float | None = None, start_date: str | None = None,
-                pool: Pool | None = None) -> dict:
+                pool: Pool | None = None, net_override: np.ndarray | None = None) -> dict:
     """只算指标不算明细，给参数对比与网格寻优复用（一次调用约 2ms）。
 
     参数为空时取池配置的默认值；start_date 为空表示不裁起点（从热身期末开始），
@@ -378,7 +559,10 @@ def performance(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None 
     holds, held, net_all, turnover_all = engine(prices, window, entry, exit_threshold, cost_rate, pc)
     lo = window_start(dates, years, start_date, int(window))
     span = slice(lo, len(dates))
-    seg = net_all[span]
+    if net_override is not None and len(net_override) != len(dates):
+        raise ValueError("net_override 必须与完整行情等长")
+    # 补丁只重写日收益，持仓/换手仍是基线：假期内的额外一手不计进 turnover
+    seg = net_all[span] if net_override is None else np.asarray(net_override, dtype=float)[span]
     nav = 100.0 * np.cumprod(1.0 + seg) / (1.0 + seg[0])
     turn = turnover_all[span].copy()
     turn[0] = 0.0                       # 窗口首日沿用上一段持仓，不算一次换仓
@@ -408,7 +592,8 @@ def performance(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None 
 def spans(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None = None,
           entry: float | None = None, exit_threshold: float | None = None,
           cost_rate: float = COST_PER_SIDE,
-          years_list: tuple[int, ...] | None = None, pool: Pool | None = None) -> list[dict]:
+          years_list: tuple[int, ...] | None = None, pool: Pool | None = None,
+          net_override: np.ndarray | None = None) -> list[dict]:
     """各周期（最近 N 年 / 0 表示全部）的区间总收益，给页面周期按钮直接用。
 
     只复用 performance（一次约 2ms），不构造净值序列与逐笔——按钮上只要两个数。
@@ -420,7 +605,8 @@ def spans(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None = None
     for years in (pc.spans if years_list is None else years_list):
         perf = performance(prices, dates, window, entry, exit_threshold, cost_rate,
                            years=int(years) or None,
-                           start_date=None if years else pc.start, pool=pc)
+                           start_date=None if years else pc.start, pool=pc,
+                           net_override=net_override)
         nav = perf["nav"]
         out.append({
             "years": int(years),
@@ -435,11 +621,15 @@ def spans(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None = None
 def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = None,
         exit_threshold: float | None = None, cost_rate: float = COST_PER_SIDE,
         years: float | None = None, start_date: str | None = None, detail: bool = True,
-        pool: Pool | None = None) -> dict:
+        pool: Pool | None = None, net_override: np.ndarray | None = None,
+        holiday_rows: list[dict] | None = None) -> dict:
     """双动量轮动回测主入口，返回前端可直接渲染的结构。
 
     信号一律在完整历史上算完再裁窗口，否则窗口首日会被热身期污染。
     window/entry/exit_threshold 为空时取池配置的默认值（A 股或 BTC）。
+    net_override 只换日收益（长假补丁）：指标/净值走补丁，逐笔仍按基线持仓切段；
+    holiday_rows 是补丁里真正动过手的长假段，作为 holiday-buy/holiday-sell
+    混进 trades（日期记在节后首日），持仓与净值都不受它影响。
     """
     pc = pool or ASHARE
     window = pc.window if window is None else window
@@ -453,7 +643,10 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
     dates = closes.index
     prices = closes[pc.all_codes].to_numpy(dtype=float)
 
-    perf = performance(prices, dates, window, entry, exit_threshold, cost_rate, years, start_date, pc)
+    base = performance(prices, dates, window, entry, exit_threshold, cost_rate, years, start_date, pc)
+    perf = base if net_override is None else performance(
+        prices, dates, window, entry, exit_threshold, cost_rate, years, start_date, pc,
+        net_override=net_override)
     lo = perf["lo"]
     span = slice(lo, len(dates))
     window_dates = dates[span]
@@ -499,6 +692,7 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
             "cost_rate": float(cost_rate),
             "rule": rule_text(int(window), float(entry), float(exit_threshold), pc.bond_label),
             "signal_lag_days": 1,
+            "net_source": "baseline" if net_override is None else "holiday_overlay",
         },
         "metrics": payload.round_numbers(metrics_rows),
         "series": [],
@@ -516,8 +710,12 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
         + [{"code": code, "points": payload.points(window_dates, bench_navs[code])} for code in pc.all_codes]
     )
     result["drawdown"] = payload.points(window_dates, np.minimum(stats["drawdown"], 0.0))
-    trades, segments, yearly = episodes(dates, prices, perf["holds"], perf["nav"], cost_rate, lo, pc)
-    result["trades"] = trades
+    # 明细以基线持仓为准：补丁不改持仓，按补丁净值切段会得到对不上的段收益；
+    # 补丁的成交单独插进来（holiday-buy/sell），日期记节后首日，收益就是净值那一根
+    trades, segments, yearly = episodes(dates, prices, base["holds"], base["nav"],
+                                        cost_rate, base["lo"], pc)
+    result["trades"] = sorted(trades + holiday_trades(holiday_rows, window_dates[0]),
+                              key=lambda row: row["date"], reverse=True)
     result["episodes"] = segments
     result["yearly"] = yearly
 

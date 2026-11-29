@@ -23,6 +23,16 @@ def frame(**columns):
     return dates, prices
 
 
+def btc_closes(n=60):
+    """BTC 池的宽表：BTC 单边上涨、创业板与国债走平。"""
+    dates = pd.bdate_range("2020-01-01", periods=n, name="trade_date")
+    return pd.DataFrame({
+        momentum.BTC_POOL[0]: 100 * 1.02 ** np.arange(n),
+        momentum.BTC_POOL[1]: np.full(n, 100.0),
+        momentum.BTC_BOND: np.full(n, 100.0),
+    }, index=dates)[momentum.BTC_ALL_CODES]
+
+
 def test_bond_index_never_joins_the_ranking():
     """国债指数只做空仓替代，涨得再猛也不能被当成池内标的持有。"""
     n = 30
@@ -226,6 +236,65 @@ def test_run_rejects_missing_columns():
     closes = pd.DataFrame({"sz.399006": np.linspace(100, 200, 60)}, index=dates)
     with pytest.raises(ValueError, match="缺少指数数据"):
         momentum.run(closes)
+
+
+# ---------------- 长假补丁的成交进明细 ----------------
+
+def holiday_row(d0="2020-02-24", d1="2020-02-28", action="买入持有", switches=1,
+                ret=0.0316, btc_gap=0.0752, locked=False):
+    """holiday_overlay 里一行补丁明细的最小形状（字段名与它一致）。"""
+    return {"d0": d0, "d1": d1, "days": 4, "action": action, "switches": switches,
+            "ret": ret, "btc_gap": btc_gap, "locked": locked}
+
+
+def test_holiday_trades_join_the_trade_log():
+    """长假里真正动过手的那段要出现在明细里：日期记在节后首日，区间可追溯。"""
+    closes = btc_closes()
+    result = momentum.run(closes, window=4, entry=0.02, exit_threshold=-0.005,
+                          pool=momentum.BTC, holiday_rows=[holiday_row()])
+
+    rows = [row for row in result["trades"] if row["side"].startswith("holiday")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["date"] == "2020-02-28" and row["span"] == "2020-02-24 → 2020-02-28"
+    assert row["code"] == momentum.BTC_POOL[0] and row["price"] is None
+    assert row["action"] == "买入持有" and row["ret"] == pytest.approx(0.0316)
+    assert [item["date"] for item in result["trades"]] == \
+        sorted((item["date"] for item in result["trades"]), reverse=True), "明细按时间倒序"
+
+
+def test_holiday_rows_that_did_not_trade_are_skipped():
+    """「不动」与「创业板锁定」不是成交，只进页头摘要，不进交易明细。"""
+    closes = btc_closes()
+    rows = [holiday_row(action="不动", switches=0, ret=0.0, btc_gap=0.0),
+            holiday_row(d0="2020-03-05", d1="2020-03-09", action="创业板锁定",
+                        switches=0, ret=0.0, btc_gap=0.0, locked=True),
+            holiday_row(d0="2020-03-12", d1="2020-03-16", action="卖出",
+                        switches=1, ret=-0.01, btc_gap=-0.02)]
+    result = momentum.run(closes, window=4, entry=0.02, exit_threshold=-0.005,
+                          pool=momentum.BTC, holiday_rows=rows)
+
+    patch = [row for row in result["trades"] if row["side"].startswith("holiday")]
+    assert [row["side"] for row in patch] == ["holiday-sell"]
+    assert patch[0]["action"] == "卖出" and patch[0]["date"] == "2020-03-16"
+
+
+def test_holiday_rows_before_the_window_are_dropped():
+    """按 1/3/5 年筛时，窗口外的长假成交不能冒出来。"""
+    closes = btc_closes()
+    result = momentum.run(closes, window=4, entry=0.02, exit_threshold=-0.005,
+                          pool=momentum.BTC, start_date="2020-03-02",
+                          holiday_rows=[holiday_row()])
+
+    assert not [row for row in result["trades"] if row["side"].startswith("holiday")]
+
+
+def test_baseline_run_has_no_holiday_trades():
+    """基础版没有补丁，明细里一条长假行都不应有。"""
+    result = momentum.run(btc_closes(), window=4, entry=0.02, exit_threshold=-0.005,
+                          pool=momentum.BTC)
+
+    assert {row["side"] for row in result["trades"]} <= {"buy", "sell"}
 
 
 def test_spans_reports_the_same_total_as_a_full_run():

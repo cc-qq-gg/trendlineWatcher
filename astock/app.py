@@ -213,7 +213,7 @@ def api_btc():
         if start is None and "years" not in args:
             start = service.BTC_DEFAULT_START
         result = service.btc_view(
-            preset=args.get("preset", "top1"),
+            preset=args.get("preset", "baseline"),
             window=args.get("window"),
             entry=args.get("entry"),
             exit_threshold=args.get("exit_threshold"),

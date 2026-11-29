@@ -108,14 +108,19 @@ def test_btc_pool_rotation_holds_bitcoin_and_reports_its_own_pool():
     json.dumps(result, allow_nan=False)
 
 
-def test_btc_presets_stay_inside_the_btc_pool():
-    """两套预设互不覆盖：top1/2/3 只在 BTC 池里存在，A 股池仍是 reference/optimized。"""
-    assert list(momentum.BTC_PRESETS) == ["top1", "top2", "top3"]
-    top1 = momentum.preset("top1", pool=momentum.BTC)
-    assert (top1["window"], top1["entry"], top1["exit_threshold"]) == (24, 0.095, 0.026)
+def test_btc_presets_are_baseline_and_holiday_variant():
+    """两档不是两套阈值：同一套 24/9.5%/2.6%，只差长假补丁开关。"""
+    assert list(momentum.BTC_PRESETS) == ["baseline", "o1e24"]
+    base = momentum.preset("baseline", pool=momentum.BTC)
+    holiday = momentum.preset("o1e24", pool=momentum.BTC)
+    assert base["variant"] == "baseline" and holiday["variant"] == "o1e24"
+    assert (base["window"], base["entry"], base["exit_threshold"]) == (24, 0.095, 0.026)
+    assert (base["window"], base["entry"], base["exit_threshold"]) == \
+        (holiday["window"], holiday["entry"], holiday["exit_threshold"])
+    assert holiday["holiday_window"] == momentum.HOLIDAY_NATURAL_WINDOW
     assert set(momentum.PRESETS) == {"reference", "optimized"}
     with pytest.raises(ValueError, match="unknown preset"):
-        momentum.preset("top1")                     # 不传池 = A 股，没有 top1
+        momentum.preset("o1e24")                 # 不传池 = A 股，没有长假档
 
 
 def test_btc_span_buttons_have_four_notches_and_match_the_full_run():
@@ -166,18 +171,93 @@ def btc_env(tmp_path, monkeypatch):
 
 
 def test_btc_view_serves_the_btc_pool_with_four_span_buttons(btc_env):
-    """service 层入口：默认 top1 预设、池配置进 meta、区间按钮是 1/3/5/全部。"""
+    """service 层入口：默认基础版预设、池配置进 meta、区间按钮是 1/3/5/全部。"""
     body = service.btc_view()
 
     assert body["meta"]["pool_key"] == "btc"
     assert body["meta"]["pool"] == momentum.BTC_POOL
     assert body["meta"]["bond"] == momentum.BTC_BOND
-    assert body["meta"]["preset"] == "top1"
-    assert body["meta"]["label"] == momentum.BTC_PRESETS["top1"]["label"]
+    assert body["meta"]["preset"] == "baseline"
+    assert body["meta"]["variant"] == "baseline"
+    assert body["meta"]["label"] == momentum.BTC_PRESETS["baseline"]["label"]
+    assert body["meta"]["net_source"] == "baseline"
+    assert "holiday" not in body, "基础版不该带长假明细"
     assert [row["years"] for row in body["spans"]] == list(momentum.BTC_SPAN_YEARS)
     assert body["metrics"][0]["code"] == "STRATEGY"
     assert body["meta"]["elapsed_ms"] >= 0.0
     json.dumps(body, allow_nan=False)
+
+
+def test_btc_view_holiday_variant_swaps_the_net_and_ships_episodes(btc_env):
+    """长假档：净值走补丁、明细仍是基线，并把逐次长假摘要塞进 holiday。"""
+    base = service.btc_view()
+    body = service.btc_view(preset="o1e24")
+
+    assert body["meta"]["variant"] == "o1e24"
+    assert body["meta"]["net_source"] == "holiday_overlay"
+    assert body["holiday"]["count"] >= 0
+    assert body["holiday"]["min_gap_days"] == momentum.HOLIDAY_MIN_GAP_DAYS
+    assert body["holiday"]["usdt_yield"] == momentum.HOLIDAY_USDT_YIELD
+    assert len(body["holiday"]["episodes"]) == body["holiday"]["count"]
+    assert body["trades"] == base["trades"], "合成日历没有长假，逐笔应与基础版一致"
+    assert body["metrics"][0]["total"] >= base["metrics"][0]["total"]
+    json.dumps(body, allow_nan=False)
+
+
+def write_flat_ashare(path, days):
+    """创业板与国债都走平：除了长假补丁，没有任何东西能触发换仓。"""
+    rows = [(day.strftime("%Y-%m-%d"), code, 100.0)
+            for code in ("sz.399006", "sh.000012") for day in days]
+    pd.DataFrame(rows, columns=data.CSV_COLUMNS).to_csv(path, index=False)
+
+
+def write_btc_minutes_daily(path, days, closes):
+    """BTC 7×24：长假期间也得有 K 线，否则补丁无从判断假期内的动量。"""
+    stamps = [day + pd.Timedelta(minutes=6 * 60 + 55) for day in days]
+    pd.DataFrame({"candle_begin_time": [stamp.strftime("%Y-%m-%d %H:%M:%S+00:00")
+                                        for stamp in stamps],
+                  "close": closes}).to_csv(path, index=False)
+
+
+@pytest.fixture()
+def holiday_env(tmp_path, monkeypatch):
+    """国庆长假：A 股 10-01~10-08 无报价，BTC 在假期第 3 天从 100 跳到 112。"""
+    bdays = pd.bdate_range("2019-01-02", "2020-12-31")
+    ashare = bdays[(bdays < "2020-10-01") | (bdays > "2020-10-08")]
+    index_path, source, cache = (tmp_path / "index_daily.csv", tmp_path / "btc_5m.csv",
+                                 tmp_path / "btc_daily.csv")
+    write_flat_ashare(index_path, ashare)
+    days = pd.date_range("2019-01-02", "2020-12-31", freq="D")
+    write_btc_minutes_daily(source, days, np.where(days >= pd.Timestamp("2020-10-03"), 112.0, 100.0))
+
+    monkeypatch.setattr(data, "DEFAULT_PATH", index_path)
+    monkeypatch.setattr(btcdata, "DEFAULT_SOURCE", source)
+    monkeypatch.setattr(btcdata, "DEFAULT_CACHE", cache)
+    for store in (service._CLOSES, service._RELATION, service._MOMENTUM, service._BTC_FRAME,
+                  service._BTC_DAILY):
+        store.clear()
+    return days
+
+
+def test_holiday_trades_show_up_in_the_btc_trade_log(holiday_env):
+    """长假里真正动过手的那笔要进交易明细，且与补丁摘要/段收益对得上。"""
+    body = service.btc_view(preset="o1e24")
+
+    patch = [row for row in body["trades"] if row["side"].startswith("holiday")]
+    assert body["holiday"]["triggered"] == 1
+    assert len(patch) == 1
+    row = patch[0]
+    matched = next(item for item in body["holiday"]["episodes"] if item["switches"] > 0)
+    assert row["date"] == matched["d1"] == "2020-10-09"
+    assert row["span"] == f"{matched['d0']} → {matched['d1']}"
+    assert row["action"] == matched["action"] == "买入持有"
+    assert row["code"] == momentum.BTC_POOL[0] and row["price"] is None
+    assert row["ret"] == pytest.approx(matched["ret"], abs=1e-9), "明细收益就是净值那一根"
+    json.dumps(body, allow_nan=False)
+
+    base = service.btc_view()
+    assert not [item for item in base["trades"] if item["side"].startswith("holiday")], \
+        "基础版没有补丁，明细不能凭空多出长假行"
 
 
 def test_btc_view_caches_identical_params_and_rejects_unknown_presets(btc_env, monkeypatch):
@@ -188,14 +268,14 @@ def test_btc_view_caches_identical_params_and_rejects_unknown_presets(btc_env, m
                       lambda *args, **kwargs: pytest.fail("命中缓存不该再取宽表"))
         assert service.btc_view() is first
 
-    second = service.btc_view(preset="top2")
-    assert second["meta"]["label"] == momentum.BTC_PRESETS["top2"]["label"]
-    assert second["meta"]["exit_threshold"] == pytest.approx(0.022)
+    second = service.btc_view(preset="o1e24")
+    assert second["meta"]["variant"] == "o1e24"
+    assert second["holiday"]["count"] == 0, "合成日历没有长假，补丁明细应为空"
 
     with pytest.raises(ValueError, match="unknown preset"):
         service.btc_view(preset="nope")
 
-    assert [row["key"] for row in service.btc_presets()] == ["top1", "top2", "top3"]
+    assert [row["key"] for row in service.btc_presets()] == ["baseline", "o1e24"]
 
 
 @pytest.fixture()
@@ -208,12 +288,12 @@ def btc_client(btc_env):
 
 
 def test_btc_api_serves_the_payload_with_query_params(btc_client):
-    resp = btc_client.get("/biga/api/btc?preset=top2&years=1")
+    resp = btc_client.get("/biga/api/btc?preset=o1e24&years=1")
     body = resp.get_json()
 
     assert resp.status_code == 200
     assert body["meta"]["pool_key"] == "btc"
-    assert body["meta"]["preset"] == "top2"
+    assert body["meta"]["preset"] == "o1e24"
     assert [row["years"] for row in body["spans"]] == list(momentum.BTC_SPAN_YEARS)
     json.dumps(body, allow_nan=False)
 
@@ -226,7 +306,7 @@ def test_btc_api_maps_bad_params_to_400_and_missing_minutes_to_503(btc_client, b
     monkeypatch.setattr(btcdata, "DEFAULT_SOURCE", tmp_path / "missing_5m.csv")
     service._MOMENTUM.clear()
     service._BTC_FRAME.clear()
-    resp = btc_client.get("/biga/api/btc?preset=top3")
+    resp = btc_client.get("/biga/api/btc?preset=o1e24")
 
     assert resp.status_code == 503
     assert "分钟线" in resp.get_json()["message"]
@@ -237,7 +317,7 @@ def test_meta_exposes_the_btc_pool_and_its_coverage(btc_client, btc_env):
 
     assert body["btc_pool"] == momentum.BTC_POOL
     assert body["btc_bond"] == momentum.BTC_BOND
-    assert [row["key"] for row in body["btc_presets"]] == ["top1", "top2", "top3"]
+    assert [row["key"] for row in body["btc_presets"]] == ["baseline", "o1e24"]
     assert body["btc_spans"] == list(momentum.BTC_SPAN_YEARS)
     assert body["btc_coverage"]["missing"] is False
     assert body["btc_coverage"]["rows"] == len(btc_env)
@@ -259,3 +339,14 @@ def test_page_splits_momentum_into_ashare_and_btc_tabs():
     assert "api/momentum" in ashare and "10 年" in ashare
     assert "api/btc" in btc and "10 年" not in btc, "BTC 只有 7 年样本，不该有 10 年档"
     assert "'BTC'" in btc or '"BTC"' in btc, "BTC 净值颜色配置要在系列表里"
+
+
+def test_page_marks_holiday_trades_in_the_year_detail():
+    """逐年明细要认假日行：动作写「长假××」、价留空、区间挂在行提示上。"""
+    html = PAGE.read_text(encoding="utf-8")
+    detail = re.search(r"function ydetailHTML\(.*?\n\}", html, re.DOTALL).group(0)
+
+    assert "holiday-buy" in detail, "买卖方向不能只看 side === 'buy'"
+    assert "长假" in detail
+    assert "trade.span" in detail and "btc_gap" in detail
+    assert "—" in detail, "假期内的成交价不在日线里，价列要留空"

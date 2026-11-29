@@ -26,6 +26,7 @@ _CLOSES: dict[str, pd.DataFrame] = {}
 _RELATION: OrderedDict[tuple, dict] = OrderedDict()
 _MOMENTUM: OrderedDict[tuple, dict] = OrderedDict()
 _BTC_FRAME: dict[tuple, tuple[tuple, pd.DataFrame]] = {}   # (指纹, BTC+A股宽表)
+_BTC_DAILY: dict[str, tuple[tuple, pd.Series]] = {}         # 指纹 → BTC 自然日日线（长假补丁用）
 
 _REFRESH = {"running": False, "started_at": None, "last": None, "error": None}
 _LOCK = threading.Lock()
@@ -137,32 +138,77 @@ def btc_closes_frame(path: str | Path | None = None) -> pd.DataFrame:
     return frame
 
 
-def btc_view(preset: str = "top1", window: int | None = None, entry: float | None = None,
+def btc_daily_series() -> pd.Series:
+    """BTC 自然日日线（含周末与 A 股假期）：长假补丁要按自然日逐日复利。
+
+    与 btc_closes_frame 不同，这里不做 A 股日历 join，所以春节、国庆这些
+    休市段的 BTC 涨跌不会丢；指纹只看 5 分钟源文件（缓存由它派生）。
+    """
+    source = Path(btcdata.DEFAULT_SOURCE)
+    src = source.stat()
+    stamp = (src.st_mtime_ns, src.st_size, btcdata.CUTOFF_MINUTES)
+    hit = _BTC_DAILY.get("key")
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    daily = btcdata.load_btc_daily(source, Path(btcdata.DEFAULT_CACHE))
+    _BTC_DAILY["key"] = (stamp, daily)
+    return daily
+
+
+def btc_view(preset: str = "baseline", window: int | None = None, entry: float | None = None,
              exit_threshold: float | None = None, cost_rate: float | None = None,
              years: float | None = None, start: str | None = None,
              detail: bool = True, path: str | Path | None = None) -> dict:
-    """BTC 双动量回测（池 = BTC 现货 + 创业板指，空仓持国债指数）。"""
+    """BTC 双动量回测（池 = BTC 现货 + 创业板指，空仓持国债指数）。
+
+    两档共用同一套信号参数：baseline 是纯 A 股收盘口径，o1e24 在其上只补长假一段
+    （净值走补丁，逐笔/年度统计仍是基线，meta.net_source 会如实标注）。
+    """
     pc = momentum.BTC
+    base = momentum.preset(preset, pc)
+    variant = base.get("variant", "baseline")
     params = _resolve(preset, window, entry, exit_threshold, cost_rate, pc)
     root = _key(path)
-    key = ("btc", root, preset, params["window"], params["entry"], params["exit_threshold"],
+    key = ("btc", root, preset, variant, params["window"], params["entry"], params["exit_threshold"],
            params["cost_rate"], years, start, bool(detail))
     if key in _MOMENTUM:
         _MOMENTUM.move_to_end(key)
         return _MOMENTUM[key]
     started = time.perf_counter()
     frame = btc_closes_frame(path)
-    result = momentum.run(frame, years=years, start_date=start, detail=bool(detail), pool=pc, **params)
+    prices = frame[pc.all_codes].to_numpy(dtype=float)
+    patch = None
+    net = None
+    if variant == "o1e24":
+        patch = momentum.holiday_overlay(prices, frame.index, btc_daily_series(), pool=pc, **params)
+        net = patch["net"]
+    result = momentum.run(frame, years=years, start_date=start, detail=bool(detail), pool=pc,
+                          net_override=net, **params,
+                          # 补丁里真正动过手的长假段混进逐笔明细（只列窗口内的）
+                          holiday_rows=patch["episodes"] if patch else None)
     result["spans"] = payload.round_numbers(momentum.spans(
-        frame[pc.all_codes].to_numpy(dtype=float), frame.index, pool=pc, **params))
+        prices, frame.index, pool=pc, net_override=net, **params))
     result["meta"]["preset"] = preset
-    result["meta"]["label"] = momentum.preset(preset, pc)["label"]
+    result["meta"]["label"] = base["label"]
+    result["meta"]["variant"] = variant
+    result["meta"]["note"] = base.get("note", "")
+    if patch is not None:
+        # 两档全样本总收益都摊在这里，页头直接显示补丁带来的超额，不用再发一次请求
+        base_spans = momentum.spans(prices, frame.index, pool=pc)
+        result["holiday"] = payload.round_numbers({
+            "count": patch["count"], "locked": patch["locked"], "triggered": patch["triggered"],
+            "min_gap_days": patch["min_gap_days"], "natural_window": patch["natural_window"],
+            "usdt_yield": patch["usdt_yield"],
+            "base_total": base_spans[-1]["total"], "total": result["spans"][-1]["total"],
+            "delta": result["spans"][-1]["total"] - base_spans[-1]["total"],
+            "episodes": patch["episodes"],
+        })
     result["meta"]["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
     return _remember(_MOMENTUM, key, result)
 
 
 def btc_presets() -> list[dict]:
-    """BTC 的三个宽网格预设（总收益前三），前端下拉框直接用。"""
+    """BTC 的两档：基础版与长假补丁版（参数相同，只差补丁开关）。"""
     return [{"key": name, **momentum.preset(name, momentum.BTC)} for name in momentum.BTC_PRESETS]
 
 

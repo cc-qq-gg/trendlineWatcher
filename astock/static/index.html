@@ -244,6 +244,7 @@
         <summary>敏感性（改一个参数，其余不动）</summary>
         <div id="momSens"></div>
       </details>
+      <div class="sec note" id="momHoliday" hidden></div>
       <div class="sec note" id="momNote"></div>
     </div>
   </div>
@@ -279,7 +280,7 @@ const MOM_VIEWS = {
     ranges: [['1 年', 1], ['3 年', 3], ['5 年', 5], ['全部', 0]],
     defaultYears: 0,
     presets: () => S.meta?.btc_presets || [],
-    defaultPreset: 'top1',
+    defaultPreset: 'baseline',
     series: [
       ['STRATEGY', '策略', '#e3b341', 2.5],
       ['BTC', 'BTC', '#f0883e', 1.8],
@@ -355,6 +356,13 @@ function applyPreset(key) {
   el('momWindow').value = p.window;
   el('momEntry').value = (p.entry * 100).toFixed(2);
   el('momExit').value = (p.exit_threshold * 100).toFixed(2);
+  // 长假档不是另一套阈值：窗口/开仓/平仓由补丁口径固定，改了就两边对不上
+  const locked = p.variant === 'o1e24';
+  ['momWindow', 'momEntry', 'momExit'].forEach((id) => {
+    el(id).disabled = locked;
+    el(id).title = locked ? '长假档沿用基础版参数，不再单独调参' : '';
+  });
+  el('momNote').textContent = p.note || '';
 }
 
 // 切 tab 只换配置：档位按钮、预设下拉、参数面板、图表都按当前视图重画
@@ -383,8 +391,9 @@ function applyMomTab(tab, options = {}) {
     })
     .join('');
   const pick = presets.find((p) => p.key === view.defaultPreset) || presets[0];
-  if (pick) applyPreset(pick.key);
-  el('momNote').textContent = pick ? pick.note : '';
+  if (pick) applyPreset(pick.key);       // note 与参数框状态都在 applyPreset 里同步
+  el('momHoliday').hidden = true;
+  el('momHoliday').innerHTML = '';
 
   // 两个池子的净值序列完全不同，切 tab 必须先清掉旧图
   if (S.momChart) {
@@ -765,12 +774,16 @@ async function loadMomentum() {
   const tab = S.momTab;
   const view = momView();
   const q = new URLSearchParams({ preset: el('momPreset').value });
+  const pick = (view.presets() || []).find((p) => p.key === q.get('preset'));
   const win = input('momWindow');
   const entry = input('momEntry', 100);
   const exit = input('momExit', 100);
-  if (win !== null) q.set('window', win);
-  if (entry !== null) q.set('entry', entry);
-  if (exit !== null) q.set('exit_threshold', exit);
+  // 长假档只认预设：参数框已禁用，带上输入框里的值只会让缓存键分裂
+  if (pick?.variant !== 'o1e24') {
+    if (win !== null) q.set('window', win);
+    if (entry !== null) q.set('entry', entry);
+    if (exit !== null) q.set('exit_threshold', exit);
+  }
   // 只传 years，不传 start：后端把「最近 N 年」当区间；都不传即全历史
   if (S.momYears[tab]) q.set('years', S.momYears[tab]);
   const key = q.toString();
@@ -791,6 +804,7 @@ async function loadMomentum() {
 
 function drawMomentum(data) {
   renderMomCards(data);
+  renderHoliday(data);
   renderRangeSpans(data);
   renderYears(data);
   renderMomTable('momSens', ['标签', 'CAGR', 'Sharpe', '回撤', '换仓'],
@@ -885,18 +899,35 @@ function ydetailHTML(data, year) {
   const rows = data.trades.filter((trade) => Number(trade.date.slice(0, 4)) === year);
   if (!rows.length) return '<div class="ydetail"><div class="empty">该年没有成交</div></div>';
   const tbody = rows.map((trade) => {
-    const buy = trade.side === 'buy';
-    return `<tr>
+    // 长假补丁的成交：方向看假期结束时的净仓位，价不在日线里、留空，区间挂行提示
+    const holiday = trade.side.startsWith('holiday');
+    const buy = (holiday ? trade.side === 'holiday-buy' : trade.side === 'buy');
+    const label = holiday ? `长假${trade.action}` : (buy ? '买入' : '卖出');
+    const hint = trade.span ? ` title="${trade.span} · BTC 假期 ${fmtPct(trade.btc_gap)}"` : '';
+    return `<tr${hint}>
       <td>${trade.date.slice(5)}</td>
-      <td class="${buy ? 'pos' : 'neg'}">${buy ? '买入' : '卖出'}</td>
+      <td class="${buy ? 'pos' : 'neg'}">${label}</td>
       <td>${SHORT[trade.code] || trade.code}</td>
-      <td>${trade.price}</td>
+      <td>${trade.price === null ? '—' : trade.price}</td>
       <td class="${sign(trade.ret)}">${trade.ret === null ? '—' : fmtPct(trade.ret)}</td>
     </tr>`;
   }).join('');
   return `<div class="ydetail"><table>
     <thead><tr><th>日期</th><th>动作</th><th>标的</th><th>价</th><th>段收益</th></tr></thead>
     <tbody>${tbody}</tbody></table></div>`;
+}
+
+function renderHoliday(data) {
+  const box = el('momHoliday');
+  const info = data.holiday;
+  // 只有长假档带这份摘要：基础版直接收起，不让页头多一行空占位
+  if (!info) { box.hidden = true; box.innerHTML = ''; return; }
+  const color = info.delta >= 0 ? '#3fb950' : '#ef5350';
+  box.hidden = false;
+  box.innerHTML = `<b>长假补丁</b> ${info.count} 次长假 · 锁定 ${info.locked} · 开仓 ${info.triggered}`
+    + ` · 全样本 ${fmtPct(info.base_total)} → <b>${fmtPct(info.total)}</b> `
+    + `<span style="color:${color}">${info.delta >= 0 ? '+' : ''}${(info.delta * 100).toFixed(1)}pp</span>`
+    + ` · 空仓计息 ${(info.usdt_yield * 100).toFixed(1)}%/年`;
 }
 
 function renderMomCards(data) {
