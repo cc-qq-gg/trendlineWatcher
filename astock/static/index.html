@@ -21,7 +21,12 @@
     .chips { gap: 4px; }
     .chips button { padding: 3px 9px; }
     .meta { font-size: 11px; }
-    .only-wide { display: none; }      /* 成本/空仓这些固定信息在手机上让位给「刷新数据」 */
+    /* tab 按钮收窄，给第一行腾出「刷新数据」的位置，口径信息再单独占一行 */
+    header .tabs { gap: 5px; }
+    header .tabs button { padding: 4px 5px; font-size: 11px; }
+    /* 成本/空仓口径不再在手机上隐藏：整行挪到 tab 与「刷新数据」之后，宁可 header 多一行 */
+    #meta { flex-basis: 100%; order: 9; }
+    .only-wide { display: inline; }
   }
   select { max-width: 100%; }
   h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .3px; }
