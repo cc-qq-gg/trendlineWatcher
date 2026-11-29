@@ -66,5 +66,25 @@ def test_the_shipped_calendar_is_loaded_and_sorted():
     assert until is not None and until >= pd.Timestamp("2026-12-31")
 
 
+def test_the_shipped_calendar_lives_with_the_code():
+    """日历是代码的输入：data/ 整个被 gitignore，放那里服务器上就会缺。"""
+    assert holidays.CLOSED_PATH.parent == Path(holidays.__file__).resolve().parent
+    assert holidays.CLOSED_PATH.exists()
+
+
+def test_the_builtin_calendar_matches_the_shipped_file():
+    """内置兜底表与文件必须同一份数据：只改一边，服务器与本机就会算出不同的长假。"""
+    assert holidays.parse_calendar(holidays.BUILTIN_CALENDAR) == holidays.load_calendar()
+
+
+def test_a_missing_file_still_knows_the_holidays(tmp_path):
+    """服务器上文件丢了也不能静默退化：内置表照样推得出节后开市日。"""
+    days, until = holidays.load_calendar(tmp_path / "nope.txt")
+    assert pd.Timestamp("2026-10-01") in days and until == pd.Timestamp("2027-01-31")
+
+    sessions = pd.DatetimeIndex(pd.to_datetime(["2026-09-30", "2026-10-05"]))
+    assert holidays.next_trading_day("2026-10-05", sessions, days, until) == pd.Timestamp("2026-10-08")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

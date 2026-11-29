@@ -8,8 +8,8 @@
 - 长假（A 股无报价且整段假期 ≥ HOLIDAY_MIN_GAP_DAYS 个自然日）不套「换仓/维持」模板，
   改发长假专版：24 自然日动量 > 开仓线就买入、持有到节后，只开仓不卖出；
 - 「整段假期」看 `holidays.next_trading_day`：历史查行情表，未来查
-  data/astock/closed_days.txt（每年 11 月补一次）；日历没维护到时退回「已休市天数」
-  并记 calendar-miss —— 宁可漏判，也不把交易日当假期。
+  astock/closed_days.txt（随代码入库；每年 11 月补一次，丢了还有内置表兜底）；
+  日历没维护到时退回「已休市天数」并记 calendar-miss —— 宁可漏判，也不把交易日当假期。
 
     python -m astock.daily_btc                 # 只打印，不发信
     python -m astock.daily_btc --send          # launchd/手动发信
@@ -223,7 +223,11 @@ def run(*, send: bool = False, today: str | None = None, now: pd.Timestamp | Non
     except Exception as exc:                       # noqa: BLE001
         daily.log(f"btc-quote-error {today} {type(exc).__name__}: {exc}", log_path, now)
 
-    calendar = calendar if calendar is not None else holidays.load_calendar()
+    if calendar is None:
+        calendar = holidays.load_calendar()
+        if not holidays.CLOSED_PATH.exists():
+            # 服务器上漏合了休市表：内置表顶上，但要在日志里留下痕迹
+            daily.log(f"calendar-builtin {today}（休市表文件缺失，已用内置表）", log_path, now)
     mode = classify(day, frame, ashare, calendar)
     last_close = _prior_close(frame, day)
     gap_days, from_calendar = holiday_gap(day, frame, *calendar)

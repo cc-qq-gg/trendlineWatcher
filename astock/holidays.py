@@ -13,8 +13,44 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 INDEX_PATH = ROOT / "data" / "astock" / "index_daily.csv"
-CLOSED_PATH = ROOT / "data" / "astock" / "closed_days.txt"
+# 日历是代码的输入，必须随代码走：data/ 整个被 gitignore，放那里服务器上就会缺
+CLOSED_PATH = Path(__file__).with_name("closed_days.txt")
 HORIZON_DAYS = 21        # 未来休市表至少覆盖到 day+21 天，否则算没维护，调用方要回退
+
+# 内置兜底：与 closed_days.txt 同一份数据。文件丢了也不能静默退化到「已休市天数」
+# 的旧口径——那会在假期头几天把长假判成短休，整个补丁就漏掉了。
+# 两处改一处就会被 test_the_builtin_calendar_matches_the_shipped_file 盯住。
+BUILTIN_CALENDAR = """
+until 2027-01-31
+
+2026-01-01
+2026-01-02
+
+2026-02-16
+2026-02-17
+2026-02-18
+2026-02-19
+2026-02-20
+2026-02-23
+
+2026-04-06
+
+2026-05-01
+2026-05-04
+2026-05-05
+
+2026-06-19
+
+2026-09-25
+
+2026-10-01
+2026-10-02
+2026-10-05
+2026-10-06
+2026-10-07
+
+2027-01-01
+"""
 
 
 def load_sessions(path: str | Path = INDEX_PATH) -> pd.DatetimeIndex:
@@ -31,29 +67,37 @@ def load_sessions(path: str | Path = INDEX_PATH) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(days.unique()).sort_values()
 
 
-def load_closed(path: str | Path = CLOSED_PATH) -> set[pd.Timestamp]:
+def load_closed(path: str | Path | None = None) -> set[pd.Timestamp]:
     """未来休市日（只写法定的工作日休市，周末不用写）；`#` 后面是注释。"""
     return load_calendar(path)[0]
 
 
-def load_calendar(path: str | Path = CLOSED_PATH) -> tuple[set[pd.Timestamp], pd.Timestamp | None]:
+def load_calendar(path: str | Path | None = None) -> tuple[set[pd.Timestamp], pd.Timestamp | None]:
     """休市日 + 覆盖截止日（`until YYYY-MM-DD` 那一行）。
 
-    截止日不能从休市日推：一月底可能一个工作日都不休，但表明明已经维护过了。
+    文件读不到就退到 BUILTIN_CALENDAR：服务器上 data/ 不会入库，宁可用内置表
+    也不能静默退回旧口径。截止日不能从休市日推：一月底可能一个工作日都不休，
+    但表明明已经维护过了。
     """
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return set(), None
+        text = Path(CLOSED_PATH if path is None else path).read_text(encoding="utf-8")
+    except OSError:                             # 文件缺失/权限不对都当「没有这份文件」
+        text = BUILTIN_CALENDAR
+    return parse_calendar(text)
+
+
+def parse_calendar(text: str) -> tuple[set[pd.Timestamp], pd.Timestamp | None]:
+    """解析休市表文本；文件与内置常量共用这一套规则。"""
     days, until = set(), None
-    for line in lines:
-        text = line.split("#", 1)[0].strip()
-        if not text:
+    for line in text.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
             continue
-        if text.lower().startswith("until"):
-            until = pd.Timestamp(text.split(None, 1)[1]) if len(text.split(None, 1)) > 1 else None
+        if body.lower().startswith("until"):
+            parts = body.split(None, 1)
+            until = pd.Timestamp(parts[1]) if len(parts) > 1 else None
         else:
-            days.add(pd.Timestamp(text))
+            days.add(pd.Timestamp(body))
     return days, until
 
 

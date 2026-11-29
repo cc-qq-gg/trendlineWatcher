@@ -209,6 +209,21 @@ def test_four_day_break_counts_as_a_holiday():
     assert result["signal"]["action"] == "长假买入"
 
 
+def test_missing_calendar_file_falls_back_to_the_builtin_table(tmp_path, monkeypatch):
+    """服务器上没合上休市表：内置表顶上，4 天长假照样认出来，而且日志留痕。"""
+    monkeypatch.setattr(daily_btc.holidays, "CLOSED_PATH", tmp_path / "gone.txt")
+    log = tmp_path / "daily_btc_log.txt"
+    result = daily_btc.run(
+        today="2026-04-07", now=pd.Timestamp("2026-04-07 14:50"),
+        frame=btc_frame(last="2026-04-03"),
+        daily_series=holiday_series(start="2025-12-01", end="2026-04-30"),
+        fetch=lambda codes, day, trace: {}, quote=lambda: 160.0,
+        log_path=log)
+
+    assert result["mode"] == "holiday" and result["signal"]["days"] == 4
+    assert "calendar-builtin" in log.read_text(encoding="utf-8")
+
+
 def test_holiday_inside_the_break_uses_the_next_trading_day():
     """清明 04-06（假期唯一工作日）：只能算出「已休 3 天」，
     但整段到 04-07 开市是 4 天，靠休市表算对才不会被判成短休。"""
