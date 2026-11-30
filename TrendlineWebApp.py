@@ -1907,6 +1907,11 @@ from astock.app import init_app as _init_astock_page
 _init_astock_page(app, '/biga', require_login=True)
 
 
+def _debug_enabled() -> bool:
+    """调试页能在 0.0.0.0 上执行任意代码：默认关，本地排障时 FLASK_DEBUG=1 临时打开。"""
+    return os.environ.get("FLASK_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 if __name__ == '__main__':
     # 创建数据目录
     import os
@@ -1915,4 +1920,4 @@ if __name__ == '__main__':
     os.makedirs(DIVERGENCE_CONFIG['output_dir'], exist_ok=True)
 
     # 启动Flask应用
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    app.run(debug=_debug_enabled(), host='0.0.0.0', port=5000)
