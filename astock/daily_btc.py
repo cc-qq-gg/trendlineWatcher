@@ -195,7 +195,7 @@ def _notify(reason: str, detail: str, today: str, now: pd.Timestamp, *, send: bo
 def run(*, send: bool = False, today: str | None = None, now: pd.Timestamp | None = None,
         mailer=None, fetch=None, quote=None, frame: pd.DataFrame | None = None,
         daily_series: pd.Series | None = None, path: str | Path | None = None,
-        calendar: tuple | None = None,
+        calendar: tuple | None = None, compare_path: str | Path | None = None,
         log_path: str | Path = LOG_PATH) -> dict:
     """跑一次 BTC 检测；返回 {sent, mode, reason, subject, body, signal}，不抛业务异常。"""
     now = now or pd.Timestamp.now()
@@ -251,6 +251,12 @@ def run(*, send: bool = False, today: str | None = None, now: pd.Timestamp | Non
             return _notify("fetch-error", f"缺 {detail}", today, now,
                            send=send, mailer=mailer, log_path=log_path)
         live = {btc_code: btc, **ashare}
+        if today == now.strftime("%Y-%m-%d") and now.time() < daily.SNAPSHOT_DEADLINE:
+            # 与 A 股版共用同一张对照表：先跑的那个把盘中价落盘，后跑的 fetch_today 直接复用
+            try:
+                daily.log_snapshot(ashare, trace, today, now, compare_path)
+            except Exception as exc:               # noqa: BLE001
+                daily.log(f"snapshot-error {type(exc).__name__}: {exc}", log_path, now)
         signal = daily.detect(daily.overlay(frame, today, live), pool=momentum.BTC)
         sources = {**trace, btc_code: "OKX"}
         subject, body = daily.render(signal, cost_bp, now.strftime("%H:%M"), sources,

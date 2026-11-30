@@ -15,6 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from astock import daily, daily_btc, momentum
 
 
+@pytest.fixture(autouse=True)
+def _compare_in_tmp(tmp_path, monkeypatch):
+    """对照表默认落在仓库 data/ 下：测试一律挪到临时目录，别把真实表写脏。"""
+    monkeypatch.setattr(daily, "COMPARE_PATH", tmp_path / "intraday_compare.csv")
+
+
 def btc_frame(days=120, last="2026-02-13", step=1.01):
     """BTC 单边上涨、创业板与国债横盘：动量二选一里 BTC 一直第一。"""
     dates = pd.bdate_range(end=last, periods=days, name="trade_date")
@@ -335,6 +341,22 @@ def test_main_exits_non_zero_when_the_mail_did_not_go_out(monkeypatch):
         "subject": "BTC 双动量 2026-02-24 长假买入（长假第 11 天）", "body": "正文"})
 
     assert daily_btc.main(["--date", "2026-02-24"]) == 1
+
+
+def test_trading_run_leaves_an_intraday_snapshot_for_the_other_momentum(tmp_path):
+    """BTC 版先跑也要把 A 股盘中价落盘：后跑的 A 股版就不用再请求一遍。"""
+    compare = tmp_path / "intraday_compare.csv"
+    now = pd.Timestamp("2026-02-13 14:50")
+
+    daily_btc.run(today="2026-02-13", now=now, frame=btc_frame(), fetch=fetch_traced,
+                  quote=lambda: 52000.0, log_path=tmp_path / "log.txt", compare_path=compare)
+
+    frame = daily.load_compare(compare)
+    day = frame[frame["trade_date"] == "2026-02-13"]
+    assert set(day["code"]) == {momentum.BTC_POOL[1], momentum.BTC_BOND}, "BTC 不进对照表"
+    assert set(day["snapshot_price"]) == {100.0}
+    assert set(day["snapshot_at"]) == {"14:50:00"}
+    assert set(day["snapshot_source"]) == {daily.PRIMARY_SOURCE}, "来源要照抄 trace"
 
 
 def test_trading_day_sends_when_quotes_are_complete():

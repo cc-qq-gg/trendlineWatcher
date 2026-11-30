@@ -96,3 +96,46 @@ def test_refresh_records_worker_failure(library, monkeypatch):
 
     assert "网络断了" in service._REFRESH["error"], "失败要落到状态里给前端看，不能抛进线程里丢掉"
     assert service._REFRESH["running"] is False
+
+
+def _append_row(path, day):
+    """模拟 15:10 写库：在尾部追加一天（值沿用最后一行）。"""
+    frame = pd.read_csv(path)
+    tail = frame[frame["trade_date"] == frame["trade_date"].max()]
+    pd.concat([frame, tail.assign(trade_date=day)], ignore_index=True).to_csv(path, index=False)
+
+
+def test_closes_rereads_the_csv_after_the_file_changes(library):
+    """常驻进程不点刷新也要看到新的一天：缓存跟着文件走，而不是等人清。"""
+    first = service.closes(library)
+    end = first.index.max()
+
+    _append_row(library, (end + pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
+
+    assert service.closes(library).index.max() > end
+
+
+def test_momentum_view_recomputes_when_the_file_changes(library):
+    """同一组参数也要跟着文件重算：否则写库后页面一直停在旧 end。"""
+    first = service.momentum_view(preset="optimized", path=library)
+    end = first["meta"]["end"]
+
+    _append_row(library, (pd.Timestamp(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
+
+    again = service.momentum_view(preset="optimized", path=library)
+
+    assert again["meta"]["end"] > end
+    assert again is not first
+
+
+def test_relations_recompute_when_the_file_changes(library):
+    """关系图同理：新写库的一天要出现在曲线末尾。"""
+    first = service.relations(codes=["sz.399006"], years=2, path=library)
+    last = first["series"][0]["points"][-1]["t"]
+
+    day = pd.Timestamp(last, unit="ms") + pd.Timedelta(days=1)
+    _append_row(library, day.strftime("%Y-%m-%d"))
+
+    again = service.relations(codes=["sz.399006"], years=2, path=library)
+
+    assert again["series"][0]["points"][-1]["t"] > last

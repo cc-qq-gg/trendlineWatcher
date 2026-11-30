@@ -22,9 +22,9 @@ DEFAULT_START = momentum.ALL_START
 BTC_DEFAULT_START = momentum.BTC_START
 
 STATE_CACHE = 4                     # 参数组合只有几十种，留 4 份够来回切（8 份在这个机器上白占几十 MB）
-_CLOSES: dict[str, pd.DataFrame] = {}
-_RELATION: OrderedDict[tuple, dict] = OrderedDict()
-_MOMENTUM: OrderedDict[tuple, dict] = OrderedDict()
+_CLOSES: dict[str, tuple[tuple, pd.DataFrame]] = {}   # path → (文件指纹, 宽表)
+_RELATION: OrderedDict[tuple, tuple[tuple, dict]] = OrderedDict()
+_MOMENTUM: OrderedDict[tuple, tuple[tuple, dict]] = OrderedDict()
 _BTC_FRAME: dict[tuple, tuple[tuple, pd.DataFrame]] = {}   # (指纹, BTC+A股宽表)
 _BTC_DAILY: dict[str, tuple[tuple, pd.Series]] = {}         # 指纹 → BTC 自然日日线（长假补丁用）
 
@@ -36,12 +36,25 @@ def _key(path) -> str:
     return str(Path(path) if path else data.DEFAULT_PATH)
 
 
+def _stamp(path: str | Path) -> tuple[int, int]:
+    """文件的 (mtime_ns, size)：写库换掉文件后缓存要自己作废，不能等人点刷新。"""
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return (0, 0)
+    return (info.st_mtime_ns, info.st_size)
+
+
 def closes(path: str | Path | None = None) -> pd.DataFrame:
     """三列宽表（顺序池内两列 + 国债指数），解析一次反复用。"""
     root = _key(path)
-    if root not in _CLOSES:
-        _CLOSES[root] = data.load_closes(momentum.ALL_CODES, root)
-    return _CLOSES[root]
+    stamp = _stamp(root)
+    hit = _CLOSES.get(root)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    frame = data.load_closes(momentum.ALL_CODES, root)
+    _CLOSES[root] = (stamp, frame)
+    return frame
 
 
 def _remember(cache: OrderedDict, key: tuple, value: dict) -> dict:
@@ -61,13 +74,16 @@ def relations(codes: list[str] | None = None, start: str | None = None,
         raise ValueError(f"years={years!r} 需在 [2, 20] 之间")
     root = _key(path)
     key = (root, tuple(codes or ()), start, int(years))
-    if key in _RELATION:
+    stamp = _stamp(root)
+    hit = _RELATION.get(key)
+    if hit is not None and hit[0] == stamp:
         _RELATION.move_to_end(key)
-        return _RELATION[key]
+        return hit[1]
     started = time.perf_counter()
     result = relation.build(codes, start, int(years), root)
     result["meta"]["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
-    return _remember(_RELATION, key, result)
+    _remember(_RELATION, key, (stamp, result))
+    return result
 
 
 # ---------------- 双动量轮动 ----------------
@@ -95,9 +111,11 @@ def momentum_view(preset: str = "optimized", window: int | None = None, entry: f
     root = _key(path)
     key = (root, preset, params["window"], params["entry"], params["exit_threshold"],
            params["cost_rate"], years, start, bool(detail))
-    if key in _MOMENTUM:
+    stamp = _stamp(root)
+    hit = _MOMENTUM.get(key)
+    if hit is not None and hit[0] == stamp:
         _MOMENTUM.move_to_end(key)
-        return _MOMENTUM[key]
+        return hit[1]
     started = time.perf_counter()
     result = momentum.run(closes(root), years=years, start_date=start, detail=bool(detail), **params)
     # 周期按钮上要显示各区间收益：顺手算掉（5 个区间约 10ms），省掉前端再发 5 次请求
@@ -107,7 +125,8 @@ def momentum_view(preset: str = "optimized", window: int | None = None, entry: f
     result["meta"]["preset"] = preset
     result["meta"]["label"] = momentum.preset(preset)["label"]
     result["meta"]["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
-    return _remember(_MOMENTUM, key, result)
+    _remember(_MOMENTUM, key, (stamp, result))
+    return result
 
 
 def presets() -> list[dict]:
@@ -116,6 +135,16 @@ def presets() -> list[dict]:
 
 
 # ---------------- BTC 双动量 ----------------
+
+def _btc_stamp(root: str) -> tuple:
+    """BTC 视图的指纹：5 分钟源 + A 股库文件，任一变了结果就得重算。"""
+    try:
+        info = Path(btcdata.DEFAULT_SOURCE).stat()
+        src = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        src = (0, 0)
+    return src + _stamp(root) + (btcdata.CUTOFF_MINUTES,)
+
 
 def btc_closes_frame(path: str | Path | None = None) -> pd.DataFrame:
     """BTC 日线 + A 股交易日的宽表，按两个源文件的 (mtime, size) 失效。
@@ -171,9 +200,11 @@ def btc_view(preset: str = "baseline", window: int | None = None, entry: float |
     root = _key(path)
     key = ("btc", root, preset, variant, params["window"], params["entry"], params["exit_threshold"],
            params["cost_rate"], years, start, bool(detail))
-    if key in _MOMENTUM:
+    stamp = _btc_stamp(root)
+    hit = _MOMENTUM.get(key)
+    if hit is not None and hit[0] == stamp:
         _MOMENTUM.move_to_end(key)
-        return _MOMENTUM[key]
+        return hit[1]
     started = time.perf_counter()
     frame = btc_closes_frame(path)
     prices = frame[pc.all_codes].to_numpy(dtype=float)
@@ -204,7 +235,8 @@ def btc_view(preset: str = "baseline", window: int | None = None, entry: float |
             "episodes": patch["episodes"],
         })
     result["meta"]["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
-    return _remember(_MOMENTUM, key, result)
+    _remember(_MOMENTUM, key, (stamp, result))
+    return result
 
 
 def btc_presets() -> list[dict]:

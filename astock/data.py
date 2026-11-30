@@ -34,11 +34,13 @@ EM_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 EM_LIVE_URL = "https://push2.eastmoney.com/api/qt/stock/get"     # 实时现价，与日K不同域名
 EM_TABLE_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 DANJUAN_PE_URL = "https://danjuanfunds.com/djapi/index_eva/pe_history/SH000300?day=all"
+TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 YIELD_TEN_YEAR_COLUMN = "EMM00166466"          # 东财国债收益率报表里「中国10年」所在列
 HTTP_TIMEOUT = 20
 HTTP_RETRIES = 3
 LIVE_TIMEOUT = 6                # 盘中兜底：一次不成就把机会让给下一家，不能拖住 14:50
 SETTLE_TIME = pd.Timestamp("15:05").time()      # 收盘 15:00 + 5 分钟等 K 线定稿
+TAIL_DAYS = 7                   # 增量重采时多回看的自然日数：足够发现前复权的历史改写
 
 # secid 形式的序列走东财行情；其余按 source 分发。internal 的不进指数关系图默认列表。
 SERIES: dict[str, dict] = {
@@ -168,10 +170,14 @@ def load_series(code: str, path: str | Path = DEFAULT_PATH) -> tuple[pd.Series, 
 
 # ---------------- 采集 ----------------
 
-def fetch_price(secid: str) -> dict[str, float]:
-    """东财日线收盘价（前复权），一次拉全量。返回 {YYYY-MM-DD: close}。"""
+def fetch_price(secid: str, begin: str | None = None) -> dict[str, float]:
+    """东财日线收盘价（前复权）。什么都不传就是全量首建；给了 begin 只拉尾声。
+
+    begin 是 YYYYMMDD：增量模式下每次多带几天重叠段，用来发现前复权改写的历史。
+    """
+    window = f"&beg={begin}" if begin else "&lmt=9000"
     url = (
-        f"{EM_KLINE_URL}?secid={secid}&klt=101&fqt=1&end=20500101&lmt=9000"
+        f"{EM_KLINE_URL}?secid={secid}&klt=101&fqt=1&end=20500101{window}"
         "&fields1=f1,f2,f3&fields2=f51,f52,f53"
     )
     payload = _http_json(url)
@@ -187,6 +193,38 @@ def fetch_price(secid: str) -> dict[str, float]:
             continue
         if close > 0:
             out[parts[0]] = close
+    return out
+
+
+def _tencent_symbol(secid: str) -> str:
+    market, _, number = secid.partition(".")
+    return ("sz" if market == "0" else "sh") + number
+
+
+def fetch_price_tencent(code: str, limit: int = 320) -> dict[str, float]:
+    """腾讯前复权日K：东财日K整个挂掉时的收盘定稿兜底（只给最后 N 根）。
+
+    只做降级源：两家前复权的基准日不同，ETF 的绝对值可能差一点；东财恢复后
+    同日期覆盖会把历史改回东财口径。
+    """
+    secid = SERIES.get(code, {}).get("secid")
+    if not secid:
+        raise ValueError(f"{code} 没有行情 secid")
+    symbol = _tencent_symbol(secid)
+    url = f"{TENCENT_KLINE_URL}?param={symbol},day,,,{int(limit)},qfq"
+    payload = _http_json(url)
+    node = (payload.get("data") or {}).get(symbol) or {}
+    rows = node.get("qfqday") or node.get("day") or []
+    out: dict[str, float] = {}
+    for row in rows:
+        if len(row) < 3:
+            continue
+        try:
+            close = float(row[2])
+        except (TypeError, ValueError):
+            continue
+        if close > 0:
+            out[str(row[0])] = close
     return out
 
 
@@ -258,8 +296,14 @@ def fetch_pmi() -> dict[str, float]:
     return out
 
 
-def collect(codes: list[str] | None = None, start_date: str = "2000-01-01") -> tuple[dict, dict]:
-    """按序列采集 {code: {date: close}} 与 {code: 错误}；单条失败不拖垮整批。"""
+def collect(codes: list[str] | None = None, start_date: str = "2000-01-01",
+            peaks: dict[str, str] | None = None,
+            sources: dict[str, str] | None = None) -> tuple[dict, dict]:
+    """按序列采集 {code: {date: close}} 与 {code: 错误}；单条失败不拖垮整批。
+
+    peaks 是每条序列库里已有的最后一天：行情序列按它只取尾声，不再每次拉 9000 根。
+    东财日K挂掉时退到腾讯前复权日K，降级会写进 sources（调用方用来留痕）。
+    """
     codes = [code for code in (codes or STORED_CODES) if code not in DERIVED]
     fetched: dict[str, dict[str, float]] = {}
     errors: dict[str, str] = {}
@@ -267,7 +311,15 @@ def collect(codes: list[str] | None = None, start_date: str = "2000-01-01") -> t
         meta = SERIES[code]
         try:
             if "secid" in meta:
-                fetched[code] = fetch_price(meta["secid"])
+                peak = (peaks or {}).get(code)
+                begin = ((pd.Timestamp(peak) - pd.Timedelta(days=TAIL_DAYS)).strftime("%Y%m%d")
+                         if peak else None)
+                try:
+                    fetched[code] = fetch_price(meta["secid"], begin=begin)
+                except (RuntimeError, ValueError):
+                    fetched[code] = fetch_price_tencent(code)
+                    if sources is not None:
+                        sources[code] = "腾讯日K"
             elif meta["source"] == "danjuan":
                 fetched[code] = fetch_pe()
             elif meta["source"] == "eastmoney_yield":
@@ -311,23 +363,48 @@ def settled_cutoff(now: pd.Timestamp | None = None) -> str:
     return day.strftime("%Y-%m-%d")
 
 
+def _drifted(points: dict[str, float], known: dict, code: str) -> bool:
+    """增量带回的重叠日里，有任何一天和库里对不上 = 前复权重算了历史。"""
+    for day, value in points.items():
+        prev = known.get((code, day))
+        if prev is not None and abs(prev - round(float(value), 6)) > 1e-9:
+            return True
+    return False
+
+
 def sync(path: str | Path = DEFAULT_PATH, codes: list[str] | None = None,
          cutoff: str | None = None) -> dict:
-    """增量补数并回写。东财给的本来就是全量，同日期覆盖即可幂等，只统计新增与改写的行数。
+    """增量补数并回写。只回传库里峰值之后的尾声，同日期覆盖即可幂等。
 
     cutoff 是允许落库的最新交易日（见 settled_cutoff）；None 表示不设闸（手工回填用）。
     同日期重采一定覆盖旧值——盘中快照写进来的半截收盘靠这一条自愈，而不是等人工清理。
+    前复权会改写历史：重叠日值变了就全量重拉那一条，再按同日期覆盖回写。
     """
     started = time.perf_counter()
     path = Path(path)
     old = load_long(path)
     peak = old.groupby("code")["trade_date"].max().to_dict() if not old.empty else {}
 
-    fetched, errors = collect(codes, start_date=min(peak.values()) if peak else "2000-01-01")
+    sources: dict[str, str] = {}
+    fetched, errors = collect(codes, start_date=min(peak.values()) if peak else "2000-01-01",
+                              peaks=peak, sources=sources)
     known = (old.set_index(["code", "trade_date"])["close"].round(6).to_dict()
              if not old.empty else {})
+    # 前复权会随分红改写历史：增量带回的重叠日若与库里不一致，这条序列就全量重拉。
+    # 降级源（腾讯）的复权基准本就和东财不同，不参与这个判定。
+    for code in list(fetched):
+        if code in sources or not _drifted(fetched[code], known, code):
+            continue
+        secid = SERIES.get(code, {}).get("secid")
+        if not secid:
+            continue
+        try:
+            fetched[code] = fetch_price(secid)
+        except (RuntimeError, ValueError) as exc:
+            errors[code] = f"复权漂移重拉失败 {exc}"
     frames = [old] if not old.empty else []
     added = updated = 0
+    append_only = set(sources)          # 降级源只补新日期，已有历史保留东财口径
     for code, points in fetched.items():
         rows = []
         for day, value in sorted(points.items()):
@@ -335,6 +412,8 @@ def sync(path: str | Path = DEFAULT_PATH, codes: list[str] | None = None,
                 continue                        # 未收盘的当日 K 线一律不落库
             fresh = round(float(value), 6)
             prev = known.get((code, day))
+            if code in append_only and prev is not None:
+                continue                        # 口径不同，不能拿降级源覆盖东财的历史
             if prev is not None and abs(prev - fresh) <= 1e-9:
                 continue                        # 值没变：旧行留着，不必重写
             if prev is None:
@@ -357,6 +436,7 @@ def sync(path: str | Path = DEFAULT_PATH, codes: list[str] | None = None,
         "end": str(merged["trade_date"].max()) if len(merged) else None,
         "cutoff": cutoff,
         "errors": errors,
+        "sources": sources,
         "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
     }
 

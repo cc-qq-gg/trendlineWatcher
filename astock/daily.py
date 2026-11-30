@@ -67,6 +67,8 @@ COMPARE_TEXT_COLUMNS = {name: str for name in
 # 只有日K型源对历史日期返回的是那一天的收盘价；实时源会拿今天的最新价冒充，必须排除
 CLOSE_SOURCES = (PRIMARY_SOURCE, "新浪")
 SNAPSHOT_DEADLINE = pd.Timestamp("15:00").time()   # 之后跑的这次已经是收盘价，不算盘中快照
+# 两个动量进程都取创业板指/国债：先跑的那个已落盘，后跑的直接复用，只补缺的
+SNAPSHOT_TTL = pd.Timedelta(minutes=30)
 
 
 def _name(code: str) -> str:
@@ -131,7 +133,9 @@ def _quote_eastmoney(code: str, today: str) -> float | None:
     secid = data.SERIES.get(code, {}).get("secid")
     if not secid:
         return None
-    return data.fetch_price(secid).get(today)
+    # 只要今天一根：给 12 天窗口（跨得过国庆/春节长假），不拉 9000 根历史
+    begin = (pd.Timestamp(today) - pd.Timedelta(days=12)).strftime("%Y%m%d")
+    return data.fetch_price(secid, begin=begin).get(today)
 
 
 def _quote_eastmoney_live(code: str, today: str) -> float | None:
@@ -175,20 +179,53 @@ def _sources() -> tuple[tuple[str, object], ...]:
             ("腾讯", _quote_tencent))
 
 
+def load_snapshot(codes: list[str], today: str,
+                  path: str | Path | None = None) -> tuple[dict[str, float], dict[str, str]]:
+    """对照表里今天 TTL 内的盘中快照，返回 (价格, 来源)。
+
+    只认「今天、且不是半小时之前抓的」：历史日没有「刚抓的快照」这回事，旧值复用
+    会把上一个时点的价当成当前价。
+    """
+    now = pd.Timestamp.now()
+    if str(today) != now.strftime("%Y-%m-%d"):
+        return {}, {}
+    frame = load_compare(path)
+    if frame.empty:
+        return {}, {}
+    rows = frame[(frame["trade_date"] == str(today)) & frame["snapshot_price"].notna()]
+    prices: dict[str, float] = {}
+    sources: dict[str, str] = {}
+    for row in rows.itertuples():
+        if row.code not in codes:
+            continue
+        taken = pd.Timestamp(f"{today} {row.snapshot_at}")
+        if taken > now or now - taken > SNAPSHOT_TTL:
+            continue
+        prices[row.code] = float(row.snapshot_price)
+        sources[row.code] = str(row.snapshot_source or "")
+    return prices, sources
+
+
 def fetch_today(codes: list[str] | None = None, today: str | None = None,
-                trace: dict[str, str] | None = None) -> dict[str, float]:
+                trace: dict[str, str] | None = None,
+                compare_path: str | Path | None = None) -> dict[str, float]:
     """当日盘中价，按 `_sources()` 的顺序逐个源兜底；trace 记录每个序列实际用的源。
 
+    - 先看对照表里今天 TTL 内的快照：同一天两个动量进程只有先到的那个真去请求；
     - 单个源报错只影响它自己那一格，继续问下一个源；
     - 所有源都「答了但没有今天的 K 线」= 非交易日，返回空字典（不算故障）；
     - 所有源都连不上 = 真故障，抛异常让 run() 发失败通知，不能静默当成非交易日。
     """
     codes = list(codes or momentum.ALL_CODES)
     today = today or pd.Timestamp.now().strftime("%Y-%m-%d")
-    out: dict[str, float] = {}
-    answered = False
+    out, reused = load_snapshot(codes, today, compare_path)
+    if trace is not None:
+        trace.update(reused)
+    answered = bool(out)
     errors: list[str] = []
     for code in codes:
+        if code in out:
+            continue
         for name, source in _sources():
             try:
                 price = source(code, today)
@@ -752,6 +789,9 @@ def run(*, send: bool = False, write: bool = False, today: str | None = None,
         result = data.sync(path or data.DEFAULT_PATH, codes=momentum.ALL_CODES, cutoff=cutoff)
         log(f"sync cutoff={cutoff} added={result['added']} updated={result['updated']} "
             f"rows={result['rows']}", log_path, now)
+        if result.get("sources"):
+            detail = "、".join(f"{code}={name}" for code, name in result["sources"].items())
+            log(f"sync-fallback {detail}", log_path, now)
 
     # 对照表：先补上已定稿日的收盘价，再决定要不要把这一次的盘中价记下来。
     # 两步都 fail-soft —— 对照表坏了也不能挡发信。

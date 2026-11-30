@@ -216,6 +216,20 @@ def test_run_writes_only_settled_bars(book, tmp_path, monkeypatch):
     assert "cutoff=2026-11-23" in (tmp_path / "log.txt").read_text(encoding="utf-8")
 
 
+def test_run_logs_a_source_downgrade(book, tmp_path, monkeypatch):
+    """东财日K挂了、落库换了源：日志里要留一条，不能静默。"""
+    monkeypatch.setattr(daily, "fetch_today",
+                        lambda codes, today, trace=None: live_prices(book))
+    monkeypatch.setattr(data, "settled_cutoff", lambda now=None: "2026-11-23")
+    monkeypatch.setattr(data, "sync", lambda path, codes=None, cutoff=None: {
+        "added": 1, "updated": 0, "rows": 1, "sources": {"sh.000012": "腾讯日K"}})
+
+    daily.run(today="2026-11-24", path=book, log_path=tmp_path / "log.txt", write=True)
+
+    text = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert "sync-fallback" in text and "腾讯日K" in text
+
+
 def test_run_skips_non_trading_day_without_calling_smtp(book, tmp_path, monkeypatch):
     monkeypatch.setattr(daily, "fetch_today", lambda codes, today, trace=None: {})
     called = []
@@ -291,6 +305,20 @@ def test_main_exits_non_zero_when_the_mail_did_not_go_out(monkeypatch):
 
 # ---------------- 多源兜底 ----------------
 
+def test_quote_eastmoney_asks_only_for_the_recent_window(monkeypatch):
+    """14:50 只要今天一根：不该为了它把 9000 根历史全拉下来。"""
+    seen = {}
+
+    def fake_price(secid, begin=None):
+        seen["begin"] = begin
+        return {"2026-11-24": 2278.99}
+
+    monkeypatch.setattr(data, "fetch_price", fake_price)
+
+    assert daily._quote_eastmoney("sz.399006", "2026-11-24") == 2278.99
+    assert seen["begin"] == "20261112", "12 天窗口足够跨过国庆/春节长假"
+
+
 def test_fetch_today_falls_back_to_sina_when_eastmoney_raises(monkeypatch):
     def boom(code, today):
         raise RuntimeError("ProxyError")
@@ -362,6 +390,55 @@ def test_fetch_today_raises_when_every_source_is_down(monkeypatch):
         monkeypatch.setattr(daily, name, boom)
     with pytest.raises(RuntimeError, match="所有源都连不上"):
         daily.fetch_today(["sh.000012"], "2026-11-24")
+
+
+def test_fetch_today_reuses_a_snapshot_taken_minutes_ago(monkeypatch):
+    """两个动量都要创业板指/国债：先跑的那个已落盘，后跑的别再请求一遍。"""
+    now = pd.Timestamp.now()
+    today = now.strftime("%Y-%m-%d")
+    daily.log_snapshot({"sz.399006": 2443.96, "sh.000012": 232.34},
+                       {"sz.399006": "东财日K", "sh.000012": "东财日K"}, today, now)
+
+    for name in SOURCE_NAMES:
+        monkeypatch.setattr(daily, name, lambda code, day: pytest.fail("快照已覆盖，不该再请求"))
+    trace = {}
+
+    prices = daily.fetch_today(["sz.399006", "sh.000012"], today, trace)
+
+    assert prices == {"sz.399006": 2443.96, "sh.000012": 232.34}
+    assert trace == {"sz.399006": "东财日K", "sh.000012": "东财日K"}, "来源要照抄快照里的，不能变成「快照」"
+
+
+def test_fetch_today_only_fetches_the_codes_the_snapshot_missing(monkeypatch):
+    now = pd.Timestamp.now()
+    today = now.strftime("%Y-%m-%d")
+    daily.log_snapshot({"sz.399006": 2443.96}, {"sz.399006": "东财日K"}, today, now)
+    calls = []
+
+    def quote(code, day):
+        calls.append(code)
+        return 2.15
+
+    monkeypatch.setattr(daily, "_quote_eastmoney", quote)
+    trace = {}
+
+    prices = daily.fetch_today(["sz.399006", "513100_PX"], today, trace)
+
+    assert prices == {"sz.399006": 2443.96, "513100_PX": 2.15}
+    assert calls == ["513100_PX"], "只补快照里缺的那一个"
+
+
+def test_fetch_today_ignores_a_stale_snapshot(monkeypatch):
+    now = pd.Timestamp.now()
+    today = now.strftime("%Y-%m-%d")
+    daily.log_snapshot({"sz.399006": 2443.96}, {"sz.399006": "东财日K"},
+                       today, now - pd.Timedelta(minutes=45))
+    monkeypatch.setattr(daily, "_quote_eastmoney", lambda code, day: 2450.0)
+    trace = {}
+
+    prices = daily.fetch_today(["sz.399006"], today, trace)
+
+    assert prices == {"sz.399006": 2450.0}, "半小时前的快照已经不代表当前价"
 
 
 def test_run_sends_a_notice_when_every_source_is_down(book, tmp_path, monkeypatch):

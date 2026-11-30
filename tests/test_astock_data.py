@@ -103,7 +103,7 @@ def test_sync_is_incremental_and_idempotent(tmp_path, monkeypatch):
         ("2024-01-03", "sh.000001", "3010"),
     ])
     fake = {"sh.000001": {"2024-01-02": 3000.0, "2024-01-03": 3010.0, "2024-01-04": 3020.0}}
-    monkeypatch.setattr(data, "collect", lambda codes, start_date: (fake, {}))
+    monkeypatch.setattr(data, "collect", lambda codes, start_date, peaks=None, sources=None: (fake, {}))
 
     first = data.sync(path)
     assert (first["added"], first["rows"], first["end"]) == (1, 3, "2024-01-04")
@@ -116,7 +116,7 @@ def test_sync_is_incremental_and_idempotent(tmp_path, monkeypatch):
 
 def test_sync_survives_a_failing_source(tmp_path, monkeypatch):
     """单条采集失败只记在 errors 里，其余序列照常落库。"""
-    monkeypatch.setattr(data, "collect", lambda codes, start_date: (
+    monkeypatch.setattr(data, "collect", lambda codes, start_date, peaks=None, sources=None: (
         {"sh.000001": {"2024-01-02": 3000.0}},
         {"CN10Y": "RuntimeError: boom"},
     ))
@@ -131,7 +131,7 @@ def test_sync_overwrites_the_same_day_instead_of_keeping_the_stale_bar(tmp_path,
         ("2024-01-02", "sh.000001", "3000"),
         ("2024-01-03", "sh.000001", "2346.22"),        # 09:47 的盘中快照
     ])
-    monkeypatch.setattr(data, "collect", lambda codes, start_date: (
+    monkeypatch.setattr(data, "collect", lambda codes, start_date, peaks=None, sources=None: (
         {"sh.000001": {"2024-01-02": 3000.0, "2024-01-03": 2278.99}}, {}))
 
     result = data.sync(path)
@@ -143,7 +143,7 @@ def test_sync_overwrites_the_same_day_instead_of_keeping_the_stale_bar(tmp_path,
 def test_sync_refuses_bars_after_the_settlement_cutoff(tmp_path, monkeypatch):
     """时间闸：cutoff 之后的点一根都不写，盘中刷新不会把今天的半截 K 线落进来。"""
     path = write_long(tmp_path / "long.csv", [("2024-01-02", "sh.000001", "3000")])
-    monkeypatch.setattr(data, "collect", lambda codes, start_date: (
+    monkeypatch.setattr(data, "collect", lambda codes, start_date, peaks=None, sources=None: (
         {"sh.000001": {"2024-01-02": 3000.0, "2024-01-03": 3010.0, "2024-01-04": 3020.0}}, {}))
 
     result = data.sync(path, cutoff="2024-01-03")
@@ -151,6 +151,166 @@ def test_sync_refuses_bars_after_the_settlement_cutoff(tmp_path, monkeypatch):
     assert result["cutoff"] == "2024-01-03"
     assert (result["added"], result["end"]) == (1, "2024-01-03")
     assert data.load_long(path)["trade_date"].tolist() == ["2024-01-02", "2024-01-03"]
+
+
+def test_sync_asks_only_for_the_tail_after_the_stored_peak(tmp_path, monkeypatch):
+    """增量：库里已到 11-27 就别再拉 9000 根，只把尾声（多带几天做漂移检测）交给 sync。"""
+    path = write_long(tmp_path / "long.csv", [
+        ("2026-11-26", "sh.000001", "3000"),
+        ("2026-11-27", "sh.000001", "3010"),
+    ])
+    seen = {}
+
+    def fake_collect(codes, start_date, peaks=None, sources=None):
+        seen["peaks"] = peaks
+        return {"sh.000001": {"2026-11-26": 3000.0, "2026-11-27": 3010.0,
+                              "2026-11-30": 3020.0}}, {}
+
+    monkeypatch.setattr(data, "collect", fake_collect)
+    result = data.sync(path)
+
+    assert result["added"] == 1 and result["end"] == "2026-11-30"
+    assert seen["peaks"] == {"sh.000001": "2026-11-27"}, "要把每条序列的库内最后一天传下去"
+    assert result["errors"] == {}, "这次没有漂移，不该走全量重拉"
+
+
+def test_collect_asks_the_kline_for_the_tail_when_a_peak_is_known(monkeypatch):
+    seen = {}
+
+    def fake_price(secid, begin=None):
+        seen[secid] = begin
+        return {"2026-11-30": 1.0}
+
+    monkeypatch.setattr(data, "fetch_price", fake_price)
+    data.collect(["sh.000001"], peaks={"sh.000001": "2026-11-27"})
+
+    assert seen["1.000001"] == "20261120", "peak 往前多取 7 天，给复权漂移留重叠段"
+
+
+def test_sync_reports_a_source_downgrade(tmp_path, monkeypatch):
+    """降级要随结果一起返回，不能静默。"""
+    path = write_long(tmp_path / "long.csv", [("2026-11-26", "sh.000001", "3000")])
+
+    def fake_collect(codes, start_date, peaks=None, sources=None):
+        if sources is not None:
+            sources["sh.000001"] = "腾讯日K"
+        return {"sh.000001": {"2026-11-27": 3010.0}}, {}
+
+    monkeypatch.setattr(data, "collect", fake_collect)
+    result = data.sync(path)
+
+    assert result["sources"] == {"sh.000001": "腾讯日K"}
+    assert result["added"] == 1
+
+
+def test_a_downgraded_source_only_appends_new_days(tmp_path, monkeypatch):
+    """腾讯前复权的基准日与东财不同：降级源只补新日期，不改写已有历史。"""
+    path = write_long(tmp_path / "long.csv", [("2026-11-26", "sh.000001", "3000")])
+
+    def fake_collect(codes, start_date, peaks=None, sources=None):
+        if sources is not None:
+            sources["sh.000001"] = "腾讯日K"
+        return {"sh.000001": {"2026-11-26": 2990.0, "2026-11-27": 3010.0}}, {}
+
+    monkeypatch.setattr(data, "collect", fake_collect)
+    result = data.sync(path)
+
+    assert result["updated"] == 0, "降级源不能改写历史"
+    assert result["added"] == 1
+    assert data.load_long(path)["close"].tolist() == [3000.0, 3010.0]
+
+
+def test_a_downgraded_source_skips_the_drift_repull(tmp_path, monkeypatch):
+    """降级源与东财口径本来就不同：不能因此去全量重拉东财（那还是挂的）。"""
+    path = write_long(tmp_path / "long.csv", [("2026-11-26", "sh.000001", "3000")])
+    calls = []
+
+    def fake_collect(codes, start_date, peaks=None, sources=None):
+        sources["sh.000001"] = "腾讯日K"
+        return {"sh.000001": {"2026-11-26": 2990.0}}, {}
+
+    def fake_price(secid, begin=None):
+        calls.append(begin)
+        return {}
+
+    monkeypatch.setattr(data, "collect", fake_collect)
+    monkeypatch.setattr(data, "fetch_price", fake_price)
+    result = data.sync(path)
+
+    assert calls == [], "降级源不参与漂移判定"
+    assert result["errors"] == {}
+
+
+def test_fetch_price_tencent_parses_qfqday(monkeypatch):
+    """腾讯日K的文字格式与东财不同：只要日期 + 收盘（第 3 列）。"""
+    payload = {"data": {"sh000001": {"qfqday": [
+        ["2026-11-26", "3000.0", "3005.0", "3010.0", "2990.0", "100"],
+        ["2026-11-27", "3005.0", "3012.0", "3020.0", "3000.0", "120"],
+    ]}}}
+    urls = []
+
+    def fake_json(url, headers=None, retries=None, timeout=None):
+        urls.append(url)
+        return payload
+
+    monkeypatch.setattr(data, "_http_json", fake_json)
+
+    assert data.fetch_price_tencent("sh.000001") == {"2026-11-26": 3005.0, "2026-11-27": 3012.0}
+    assert "param=sh000001,day,,,320,qfq" in urls[0]
+
+
+def test_collect_falls_back_to_tencent_when_eastmoney_kline_is_down(monkeypatch):
+    """东财日K整个挂掉时，收盘定稿退到腾讯，不能当天缺数。"""
+    def boom(secid, begin=None):
+        raise RuntimeError("ProxyError")
+
+    monkeypatch.setattr(data, "fetch_price", boom)
+    monkeypatch.setattr(data, "fetch_price_tencent",
+                        lambda code, limit=320: {"2026-11-27": 3010.0})
+    sources = {}
+
+    fetched, errors = data.collect(["sh.000001"], peaks={"sh.000001": "2026-11-26"},
+                                   sources=sources)
+
+    assert fetched == {"sh.000001": {"2026-11-27": 3010.0}}
+    assert errors == {}
+    assert sources == {"sh.000001": "腾讯日K"}, "降级要留痕，不能静默"
+
+
+def test_collect_still_pulls_everything_without_a_peak(monkeypatch):
+    seen = {}
+
+    def fake_price(secid, begin=None):
+        seen[secid] = begin
+        return {}
+
+    monkeypatch.setattr(data, "fetch_price", fake_price)
+    data.collect(["sh.000001"])
+
+    assert seen["1.000001"] is None, "库是空的或没传 peak 时就是全量首建"
+
+
+def test_sync_refetches_the_whole_history_when_a_revised_close_appears(tmp_path, monkeypatch):
+    """前复权会改写历史：增量带回的重叠日与库里不一致，就说明这条序列要全量重拉。"""
+    path = write_long(tmp_path / "long.csv", [
+        ("2026-11-26", "sh.000001", "3000"),
+        ("2026-11-27", "sh.000001", "3010"),
+    ])
+    calls = []
+
+    monkeypatch.setattr(data, "collect", lambda codes, start_date, peaks=None, sources=None: (
+        {"sh.000001": {"2026-11-26": 2990.0, "2026-11-27": 3010.0}}, {}))
+
+    def fake_price(secid, begin=None):
+        calls.append(begin)
+        return {"2026-11-26": 2990.0, "2026-11-27": 3010.0, "2026-11-30": 3020.0}
+
+    monkeypatch.setattr(data, "fetch_price", fake_price)
+    result = data.sync(path)
+
+    assert calls == [None], "检测到漂移就全量重拉一次（不带 begin）"
+    assert (result["updated"], result["added"]) == (1, 1)
+    assert data.load_long(path)["close"].tolist() == [2990.0, 3010.0, 3020.0]
 
 
 def test_settled_cutoff_holds_the_current_day_until_1505():
