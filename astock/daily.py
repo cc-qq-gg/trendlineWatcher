@@ -312,6 +312,7 @@ def detect(closes: pd.DataFrame, window: int | None = None, entry: float | None 
         value = float(rets[-1, col])
         reads[code] = {
             "return": value,
+            "price": float(prices[-1, col]),   # 算出这个涨幅用的那份价
             "gap": float(entry - value),       # 还差多少才够开仓，负数代表已超过
         }
     return {
@@ -362,7 +363,8 @@ def _read_rows(reads: dict) -> list[dict]:
     for code, read in reads.items():
         gap = read["gap"] * 100
         tail = f"还差 {gap:.2f} 个百分点开仓" if gap > 0 else f"已超开仓线 {-gap:.2f} 个百分点"
-        rows.append({"name": _name(code), "ret": f"{read['return'] * 100:+.2f}%", "tail": tail})
+        rows.append({"name": _name(code), "price": _quote(read["price"]),
+                     "ret": f"{read['return'] * 100:+.2f}%", "tail": tail})
     return rows
 
 
@@ -373,6 +375,11 @@ def _price(value: float) -> str:
     if value >= 10:
         return f"{value:.3f}"
     return f"{value:.4f}"
+
+
+def _quote(value: float) -> str:
+    """读数行里的现价：BTC 上万用千分位，ETF 两块钱要四位，指数两位。"""
+    return f"{value:,.2f}" if value >= 1000 else _price(value)
 
 
 def _trade_rows(recent: list[dict]) -> list[dict]:
@@ -546,9 +553,11 @@ def render(signal: dict, cost_bp: float, fetched_at: str,
     ]
     read_rows = _read_rows(signal["reads"])
     name_w = max(_width(row["name"]) for row in read_rows)
+    price_w = max(_width(row["price"]) for row in read_rows)
     ret_w = max(_width(row["ret"]) for row in read_rows)
     for row in read_rows:
         lines.append(f"  {_pad(row['name'], name_w)}  "
+                     f"{_pad(row['price'], price_w, right=True)}  "
                      f"{_pad(row['ret'], ret_w, right=True)}  {row['tail']}")
 
     lines += ["", "最近十次交易（新→旧，费后）"]
@@ -611,7 +620,8 @@ def render_html(signal: dict, cost_bp: float, fetched_at: str,
     pool_html = "".join(entry(code) for code in pc.all_codes)
 
     reads = "".join(
-        f'<tr><td style="padding:7px 0 0">{esc(row["name"])}</td>'
+        f'<tr><td style="padding:7px 0 0;white-space:nowrap">{esc(row["name"])}'
+        f'<span style="color:{GREY};font-weight:400;margin-left:6px">{esc(row["price"])}</span></td>'
         f'<td align="right" style="padding:7px 0 0;font-weight:600;white-space:nowrap">'
         f'{esc(row["ret"])}</td></tr>'
         f'<tr><td colspan="2" style="padding:1px 0 7px;color:{GREY};font-size:12px;'

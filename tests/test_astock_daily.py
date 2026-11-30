@@ -495,6 +495,27 @@ def test_price_precision_follows_the_magnitude():
     assert daily._price(2.283) == "2.2830"
 
 
+def test_render_show_the_price_that_produced_each_read(book):
+    """读数行要带当时取到的那份价格：14:50 用的是盘中价，事后得能对照行情软件。"""
+    closes = data.load_closes(momentum.ALL_CODES, book)
+    signal = daily.detect(closes)
+    code = momentum.POOL[0]
+    assert signal["reads"][code]["price"] == pytest.approx(float(closes[code].iloc[-1]))
+
+    shown = daily._quote(signal["reads"][code]["price"])
+    _, body = daily.render(signal, cost_bp=4, fetched_at="14:50")
+    page = daily.render_html(signal, cost_bp=4, fetched_at="14:50")
+    assert shown in body, "纯文本读数行缺价格"
+    assert shown in page, "HTML 读数行缺价格"
+
+
+def test_quote_precision_follows_the_magnitude():
+    """价上万要千分位（BTC），ETF 两块钱要四位，指数两位。"""
+    assert daily._quote(90234.5) == "90,234.50"
+    assert daily._quote(2542.18) == "2,542.18"
+    assert daily._quote(2.157) == "2.1570"
+
+
 def test_render_prints_asset_codes_for_the_pool_and_the_verdict(book):
     """池内资产和结论都要带代码：邮件里只有中文名对不上行情软件。"""
     closes = data.load_closes(momentum.ALL_CODES, book)
