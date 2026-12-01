@@ -50,6 +50,14 @@ module.exports = {
       cron_restart: '50 14 * * 1-5',
     }),
 
+    // BTC 双动量与 A 股版同一时刻跑，但取数、正文、日志各自独立。
+    // 它以前只装在开发机的 launchd 里，结果服务器和本机同时发：邮箱收到两封 A 股，
+    // 而本机读的是没跑 15:10 同步的旧库。统一到这里，本机不再装 14:50 任务。
+    app('astock-daily-btc', 'python -m astock.daily_btc --send --cron', {
+      autorestart: false,
+      cron_restart: '50 14 * * 1-5',
+    }),
+
     // 15:10 把已定稿的收盘行写进 CSV（不带 --send，不发信）。少了这一步库不会自己长，
     // detect 算的是「历史 + 今日盘中价」，历史缺口会让窗口数对不上交易日。
     // --cron 带上收盘窗口：部署时立刻被拉起也不会去拉数据、更不会被 SIGINT 打断在写盘中
