@@ -279,7 +279,7 @@ def detect(closes: pd.DataFrame, window: int | None = None, entry: float | None 
            pool: momentum.Pool | None = None) -> dict:
     """复用回测的同一套规则算末两日的目标持仓：今天该持什么、跟昨天比换没换。
 
-    pool 决定池内标的与空仓替代；参数为空时取该池默认值（A 股 20/3.45%/1.05%，
+    pool 决定池内标的与空仓替代；参数为空时取该池默认值（A 股 20/2.75%/0%，
     BTC 24/9.5%/2.6%）。
     """
     pc = pool or momentum.ASHARE
