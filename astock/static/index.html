@@ -219,7 +219,9 @@
     <details class="adv">
       <summary>参数</summary>
       <div class="adv-body">
-        <span class="k">窗口</span><input id="momWindow" type="number" min="2" max="250" step="1">
+        <span class="k">排序窗</span><input id="momWindow" type="number" min="2" max="250" step="1">
+        <span class="k">开仓窗</span><input id="momEntryWindow" type="number" min="2" max="250" step="1">
+        <span class="k">平仓窗</span><input id="momExitWindow" type="number" min="2" max="250" step="1">
         <span class="k">开仓 %</span><input id="momEntry" type="number" min="-50" max="50" step="0.05">
         <span class="k">平仓 %</span><input id="momExit" type="number" min="-50" max="50" step="0.05">
       </div>
@@ -354,11 +356,13 @@ function applyPreset(key) {
   if (!p) return;
   el('momPreset').value = key;
   el('momWindow').value = p.window;
+  el('momEntryWindow').value = p.entry_window ?? p.window;
+  el('momExitWindow').value = p.exit_window ?? p.window;
   el('momEntry').value = (p.entry * 100).toFixed(2);
   el('momExit').value = (p.exit_threshold * 100).toFixed(2);
   // 长假档不是另一套阈值：窗口/开仓/平仓由补丁口径固定，改了就两边对不上
   const locked = p.variant === 'o1e24';
-  ['momWindow', 'momEntry', 'momExit'].forEach((id) => {
+  ['momWindow', 'momEntryWindow', 'momExitWindow', 'momEntry', 'momExit'].forEach((id) => {
     el(id).disabled = locked;
     el(id).title = locked ? '长假档沿用基础版参数，不再单独调参' : '';
   });
@@ -385,8 +389,13 @@ function applyMomTab(tab, options = {}) {
   const presets = view.presets();
   el('momPreset').innerHTML = presets
     .map((p) => {
-      // 下拉只放名字，窗口/开仓/平仓塞 title 与「参数」面板，移动端不再被截断
-      const detail = `${p.window}日 / ${(p.entry * 100).toFixed(2)}% / ${(p.exit_threshold * 100).toFixed(2)}%`;
+      // 下拉只放名字，三窗独立时把三个窗口都塞进 title 与「参数」面板，移动端不再被截断
+      const ew = p.entry_window ?? p.window;
+      const xw = p.exit_window ?? p.window;
+      const winText = (ew === p.window && xw === p.window)
+        ? `${p.window}日`
+        : `排序${p.window}/开仓${ew}/平仓${xw}日`;
+      const detail = `${winText} / ${(p.entry * 100).toFixed(2)}% / ${(p.exit_threshold * 100).toFixed(2)}%`;
       return `<option value="${p.key}" title="${detail}">${p.label}</option>`;
     })
     .join('');
@@ -776,11 +785,15 @@ async function loadMomentum() {
   const q = new URLSearchParams({ preset: el('momPreset').value });
   const pick = (view.presets() || []).find((p) => p.key === q.get('preset'));
   const win = input('momWindow');
+  const entryWin = input('momEntryWindow');
+  const exitWin = input('momExitWindow');
   const entry = input('momEntry', 100);
   const exit = input('momExit', 100);
   // 长假档只认预设：参数框已禁用，带上输入框里的值只会让缓存键分裂
   if (pick?.variant !== 'o1e24') {
     if (win !== null) q.set('window', win);
+    if (entryWin !== null) q.set('entry_window', entryWin);
+    if (exitWin !== null) q.set('exit_window', exitWin);
     if (entry !== null) q.set('entry', entry);
     if (exit !== null) q.set('exit_threshold', exit);
   }

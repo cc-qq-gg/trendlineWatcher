@@ -35,12 +35,27 @@ def library(tmp_path):
 
 def test_explicit_params_override_the_preset(library):
     base = service._resolve("reference", None, None, None, None)
-    assert base == {"window": 20, "entry": 0.005, "exit_threshold": -0.005,
-                    "cost_rate": momentum.COST_PER_SIDE}
+    assert base == {"window": 20, "entry_window": 20, "exit_window": 20, "entry": 0.005,
+                    "exit_threshold": -0.005, "cost_rate": momentum.COST_PER_SIDE}
 
     overridden = service._resolve("reference", 30, 0.02, 0.0, None)
-    assert overridden == {"window": 30, "entry": 0.02, "exit_threshold": 0.0,
-                          "cost_rate": momentum.COST_PER_SIDE}
+    assert overridden == {"window": 30, "entry_window": 30, "exit_window": 30, "entry": 0.02,
+                          "exit_threshold": 0.0, "cost_rate": momentum.COST_PER_SIDE}
+
+
+def test_three_window_preset_keeps_its_windows_unless_overridden(library):
+    three = service._resolve("three_window", None, None, None, None)
+    assert (three["window"], three["entry_window"], three["exit_window"]) == (20, 18, 20)
+    assert (three["entry"], three["exit_threshold"]) == (0.025, 0.01)
+
+    # 只改排序窗：开/平仓窗保持预设值；要改得单独传
+    tweaked = service._resolve("three_window", 25, None, None, None)
+    assert (tweaked["window"], tweaked["entry_window"], tweaked["exit_window"]) == (25, 18, 20)
+    explicit = service._resolve("three_window", None, None, None, None,
+                                entry_window=16, exit_window=22)
+    assert (explicit["entry_window"], explicit["exit_window"]) == (16, 22)
+    with pytest.raises(ValueError):
+        service._resolve("three_window", None, None, None, None, entry_window=1)
 
 
 def test_out_of_range_params_fail_before_computing(library):

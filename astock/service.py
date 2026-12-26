@@ -89,11 +89,22 @@ def relations(codes: list[str] | None = None, start: str | None = None,
 # ---------------- 双动量轮动 ----------------
 
 def _resolve(preset: str, window, entry, exit_threshold, cost_rate,
-             pool: momentum.Pool | None = None) -> dict:
-    """预设打底，显式参数覆盖；两边都不给就用该池的默认参数。"""
+             pool: momentum.Pool | None = None,
+             entry_window: int | None = None, exit_window: int | None = None) -> dict:
+    """预设打底，显式参数覆盖；两边都不给就用该池的默认参数。
+
+    开/平仓窗未指定时沿用预设自己的（单窗预设即排序窗）；三窗预设能原样落到回测。
+    """
     base = momentum.preset(preset, pool)
+    rank_w = base["window"] if window is None else int(window)
+    # 单窗预设没有开/平仓窗字段：显式改排序窗时跟着改，保持「改窗口=同窗」的旧语义；
+    # 三窗预设自带开/平仓窗，显式改排序窗不乱动它们，要改得单独传 entry_window/exit_window。
     params = {
-        "window": base["window"] if window is None else int(window),
+        "window": rank_w,
+        "entry_window": int(base.get("entry_window", rank_w)
+                            if entry_window is None else entry_window),
+        "exit_window": int(base.get("exit_window", rank_w)
+                           if exit_window is None else exit_window),
         "entry": base["entry"] if entry is None else float(entry),
         "exit_threshold": base["exit_threshold"] if exit_threshold is None else float(exit_threshold),
         "cost_rate": momentum.COST_PER_SIDE if cost_rate is None else float(cost_rate),
@@ -105,12 +116,14 @@ def _resolve(preset: str, window, entry, exit_threshold, cost_rate,
 def momentum_view(preset: str = "optimized", window: int | None = None, entry: float | None = None,
                   exit_threshold: float | None = None, cost_rate: float | None = None,
                   years: float | None = None, start: str | None = momentum.ALL_START,
-                  detail: bool = True, path: str | Path | None = None) -> dict:
+                  detail: bool = True, path: str | Path | None = None,
+                  entry_window: int | None = None, exit_window: int | None = None) -> dict:
     """L146064 双动量轮动回测（净值 / 指标 / 逐笔 / 敏感性）。"""
-    params = _resolve(preset, window, entry, exit_threshold, cost_rate)
+    params = _resolve(preset, window, entry, exit_threshold, cost_rate,
+                      entry_window=entry_window, exit_window=exit_window)
     root = _key(path)
-    key = (root, preset, params["window"], params["entry"], params["exit_threshold"],
-           params["cost_rate"], years, start, bool(detail))
+    key = (root, preset, params["window"], params["entry_window"], params["exit_window"],
+           params["entry"], params["exit_threshold"], params["cost_rate"], years, start, bool(detail))
     stamp = _stamp(root)
     hit = _MOMENTUM.get(key)
     if hit is not None and hit[0] == stamp:
@@ -187,7 +200,8 @@ def btc_daily_series() -> pd.Series:
 def btc_view(preset: str = "baseline", window: int | None = None, entry: float | None = None,
              exit_threshold: float | None = None, cost_rate: float | None = None,
              years: float | None = None, start: str | None = None,
-             detail: bool = True, path: str | Path | None = None) -> dict:
+             detail: bool = True, path: str | Path | None = None,
+             entry_window: int | None = None, exit_window: int | None = None) -> dict:
     """BTC 双动量回测（池 = BTC 现货 + 创业板指，空仓持国债指数）。
 
     两档共用同一套信号参数：baseline 是纯 A 股收盘口径，o1e24 在其上只补长假一段
@@ -196,9 +210,11 @@ def btc_view(preset: str = "baseline", window: int | None = None, entry: float |
     pc = momentum.BTC
     base = momentum.preset(preset, pc)
     variant = base.get("variant", "baseline")
-    params = _resolve(preset, window, entry, exit_threshold, cost_rate, pc)
+    params = _resolve(preset, window, entry, exit_threshold, cost_rate, pc,
+                      entry_window=entry_window, exit_window=exit_window)
     root = _key(path)
-    key = ("btc", root, preset, variant, params["window"], params["entry"], params["exit_threshold"],
+    key = ("btc", root, preset, variant, params["window"], params["entry_window"],
+           params["exit_window"], params["entry"], params["exit_threshold"],
            params["cost_rate"], years, start, bool(detail))
     stamp = _btc_stamp(root)
     hit = _MOMENTUM.get(key)

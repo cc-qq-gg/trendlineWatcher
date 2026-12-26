@@ -14,8 +14,13 @@
 0.05%-15% 步长 0.05%）按 Calmar 寻优：原最优点在开仓 3.45%、平仓 1.05%，现在是
 在其邻域内取整的主策略参数。窗口 20 日是唯一回撤可控的窗口，19/21 日的最优点落在
 完全不同的阈值上、27 日以后 Calmar 掉到 0.9 以下，所以「窗口」这一维本身就是尖峰
-而非平台；优化参数是样本内寻优，不宜外推。另有一个结构性事实：平仓阈值 ≥ 开仓阈值
-时是无效参数（`best > entry` 已先命中，粘滞分支永远不会单独生效）。
+而非平台；优化参数是样本内寻优，不宜外推。
+
+three_window 是候选预设：排序 20 日、开仓 18 日 > 2.5%、平仓 20 日 < 1%，三个窗口
+独立。状态机语义与 bigA/reproduce_ycyflh_pair.replica_targets 一致：持仓失去第一名
+或平仓窗涨幅跌破 exit_threshold 就离场，仅当「失去第一名且新第一名过开仓线」时直接
+换仓；三个窗口相同时退化为单窗（与旧实现逐日一致）。样本内相对 optimized 的增益不
+显著（配对检验 t≈1.4，参数邻域是尖峰而非平台），只作对比展示，不替代主策略。
 """
 
 from __future__ import annotations
@@ -44,6 +49,10 @@ PRESETS = {
                   "note": "ycyflh L146064 原始规则"},
     "optimized": {"label": "优化参数", "window": 20, "entry": 0.0275, "exit_threshold": 0.0,
                   "note": "主策略：20 日窗口、2.75% 开仓、0 平仓（全网格寻优参数邻域取整）"},
+    "three_window": {"label": "三窗参数", "window": 20, "entry_window": 18, "exit_window": 20,
+                     "entry": 0.025, "exit_threshold": 0.01,
+                     "note": ("候选：排序 20 日 / 开仓 18 日 > 2.5% / 平仓 20 日 < 1%（直接切换）；"
+                              "样本内增益不显著（t≈1.4），仅对比展示，不替代主策略")},
 }
 
 # BTC 双动量（bigA 宽网格总收益前三）：池内是 BTC 现货与创业板指，空仓仍持国债指数。
@@ -78,7 +87,8 @@ COST_PER_SIDE = 0.0004
 RF_ANNUAL = 0.02
 TRADING_DAYS = 252
 SPAN_YEARS = (1, 3, 5, 10, 0)      # 页面周期按钮：最近 N 年，0 = 全部
-LIMITS = {"window": (2, 250), "entry": (-0.5, 0.5), "exit_threshold": (-0.5, 0.5), "cost_rate": (0.0, 0.02)}
+LIMITS = {"window": (2, 250), "entry_window": (2, 250), "exit_window": (2, 250),
+          "entry": (-0.5, 0.5), "exit_threshold": (-0.5, 0.5), "cost_rate": (0.0, 0.02)}
 
 
 @dataclass(frozen=True)
@@ -120,7 +130,16 @@ def preset(name: str, pool: Pool | None = None) -> dict:
     return dict(item)
 
 
-def check(window: int, entry: float, exit_threshold: float, cost_rate: float = COST_PER_SIDE) -> None:
+def windows(window: int, entry_window: int | None = None,
+            exit_window: int | None = None) -> tuple[int, int, int]:
+    """三窗归一成（排序窗, 开仓窗, 平仓窗）；未指定开/平仓窗时与排序窗同窗。"""
+    rank_w = int(window)
+    return (rank_w, rank_w if entry_window is None else int(entry_window),
+            rank_w if exit_window is None else int(exit_window))
+
+
+def check(window: int, entry: float, exit_threshold: float, cost_rate: float = COST_PER_SIDE,
+          entry_window: int | None = None, exit_window: int | None = None) -> None:
     """参数越界在计算之前就报错，接口层统一转 400。"""
     for name, value in (("window", window), ("entry", entry), ("exit_threshold", exit_threshold), ("cost_rate", cost_rate)):
         low, high = LIMITS[name]
@@ -128,13 +147,26 @@ def check(window: int, entry: float, exit_threshold: float, cost_rate: float = C
             raise ValueError(f"{name} must be a finite number")
         if not (low <= value <= high):
             raise ValueError(f"{name}={value!r} out of range [{low}, {high}]")
-    if isinstance(window, bool) or int(window) != window:
-        raise ValueError(f"window={window!r} must be int")
+    for name, value in (("window", window), ("entry_window", entry_window), ("exit_window", exit_window)):
+        if value is None:
+            if name == "window":
+                raise ValueError(f"window={value!r} must be int")
+            continue
+        low, high = LIMITS[name]
+        if isinstance(value, bool) or int(value) != value:
+            raise ValueError(f"{name}={value!r} must be int")
+        if not (low <= value <= high):
+            raise ValueError(f"{name}={value!r} out of range [{low}, {high}]")
 
 
-def rule_text(window: int, entry: float, exit_threshold: float, bond_label: str = "国债指数") -> str:
-    return (f"{window}日涨幅排名第一且>{entry * 100:+.2f}%时持有，"
-            f"失去第一或跌破{exit_threshold * 100:+.2f}%平仓，空仓持{bond_label}")
+def rule_text(window: int, entry: float, exit_threshold: float, bond_label: str = "国债指数",
+              entry_window: int | None = None, exit_window: int | None = None) -> str:
+    rank_w, entry_w, exit_w = windows(window, entry_window, exit_window)
+    if entry_w == rank_w and exit_w == rank_w:
+        return (f"{rank_w}日涨幅排名第一且>{entry * 100:+.2f}%时持有，"
+                f"失去第一或跌破{exit_threshold * 100:+.2f}%平仓，空仓持{bond_label}")
+    return (f"{rank_w}日涨幅排名第一且{entry_w}日涨幅>{entry * 100:+.2f}%时持有，"
+            f"失去第一或{exit_w}日涨幅跌破{exit_threshold * 100:+.2f}%平仓，空仓持{bond_label}")
 
 
 # ---------------- 信号 ----------------
@@ -149,22 +181,30 @@ def momentum_returns(prices: np.ndarray, window: int) -> np.ndarray:
 
 
 def target_index(prices: np.ndarray, window: int = WINDOW, entry: float = ENTRY,
-                 exit_threshold: float = EXIT, pool: Pool | None = None) -> np.ndarray:
+                 exit_threshold: float = EXIT, pool: Pool | None = None,
+                 entry_window: int | None = None, exit_window: int | None = None) -> np.ndarray:
     """逐日目标持仓列号：-1 = 空仓（持债），0..k-1 = 池内标的。
+
+    三窗：排序窗 window 定第一名，开仓窗 entry_window 判「新第一名 > entry」，平仓窗
+    exit_window 判「持仓 < exit_threshold」。未指定开/平仓窗时与排序窗同窗。
 
     状态机必须串行推进（今天的持仓取决于昨天），但涨幅、第一名都已向量化，
     循环体只剩几个标量比较，3000 个交易日约 1ms。
 
-    排名只在池内各列之间做，空仓替代品种不参与竞争；热身期任一列还没涨幅数据就
-    整行跳过，与 bigA 的 `np.isnan(row).any()` 同口径。
+    排名只在池内各列之间做，空仓替代品种不参与竞争；热身期任一窗口任一列还没涨幅
+    数据就整行跳过，与 bigA replica_targets 的 `np.isnan(...).any()` 同口径。
+    语义同 replica_targets：持仓失去第一名或跌破平仓线就离场，只有「失去第一名且
+    新第一名过了开仓线」才直接换仓；自己仍是第一名但跌破平仓线时无条件平仓。
     """
-    ret = momentum_returns(prices[:, :len((pool or ASHARE).pool)], window)
-    valid = ~np.isnan(ret).any(axis=1)
-    leaders = np.argmax(np.where(np.isnan(ret), -np.inf, ret), axis=1)
-    best = ret[np.arange(ret.shape[0]), leaders]
-    leaders = leaders.tolist()
-    best = best.tolist()
-    columns = [column.tolist() for column in ret.T]     # columns[资产][日]，比 ret[i, h] 快一截
+    pool_cols = prices[:, :len((pool or ASHARE).pool)]
+    rank_w, entry_w, exit_w = windows(window, entry_window, exit_window)
+    ret = momentum_returns(pool_cols, rank_w)
+    gate = ret if entry_w == rank_w else momentum_returns(pool_cols, entry_w)
+    exit_ret = ret if exit_w == rank_w else momentum_returns(pool_cols, exit_w)
+    valid = ~(np.isnan(ret).any(axis=1) | np.isnan(gate).any(axis=1) | np.isnan(exit_ret).any(axis=1))
+    leaders = np.argmax(np.where(np.isnan(ret), -np.inf, ret), axis=1).tolist()
+    gate_cols = [column.tolist() for column in gate.T]
+    exit_cols = [column.tolist() for column in exit_ret.T]
 
     holds = np.full(ret.shape[0], -1, dtype=np.int8)
     holding = -1
@@ -173,14 +213,17 @@ def target_index(prices: np.ndarray, window: int = WINDOW, entry: float = ENTRY,
             continue
         leader = leaders[i]
         if holding >= 0:
-            if holding == leader and columns[holding][i] >= exit_threshold:
-                current = holding
-            elif best[i] > entry:
-                current = leader
+            lost = leader != holding
+            broke = exit_cols[holding][i] < exit_threshold
+            if lost or broke:
+                if lost and gate_cols[leader][i] > entry:
+                    current = leader
+                else:
+                    current = -1
             else:
-                current = -1
+                current = holding
         else:
-            current = leader if best[i] > entry else -1
+            current = leader if gate_cols[leader][i] > entry else -1
         holding = current
         holds[i] = current
     return holds
@@ -278,7 +321,8 @@ def holiday_overlay(prices: np.ndarray, dates, btc_daily, window: int | None = N
                     cost_rate: float = COST_PER_SIDE,
                     pool: Pool | None = None, usdt_yield: float = HOLIDAY_USDT_YIELD,
                     min_gap_days: int = HOLIDAY_MIN_GAP_DAYS,
-                    natural_window: int = HOLIDAY_NATURAL_WINDOW, two_way: bool = False) -> dict:
+                    natural_window: int = HOLIDAY_NATURAL_WINDOW, two_way: bool = False,
+                    entry_window: int | None = None, exit_window: int | None = None) -> dict:
     """全样本日收益 + 长假补丁：返回补丁净收益、基线净收益与逐次长假明细。
 
     btc_daily 是按自然日索引的 BTC 日线（07:00 UTC 收盘口径）；假期内按自然日 ffill，
@@ -295,8 +339,9 @@ def holiday_overlay(prices: np.ndarray, dates, btc_daily, window: int | None = N
     prices = np.asarray(prices, dtype=float)
     dates = pd.DatetimeIndex(dates)
     n = len(dates)
-    if n <= window + 1:
-        raise ValueError(f"行情不足，至少需要 {window + 2} 个交易日")
+    warm = max(windows(int(window), entry_window, exit_window))
+    if n <= warm + 1:
+        raise ValueError(f"行情不足，至少需要 {warm + 2} 个交易日")
 
     px = pd.to_numeric(pd.Series(btc_daily), errors="coerce").dropna()
     if px.empty:
@@ -309,10 +354,10 @@ def holiday_overlay(prices: np.ndarray, dates, btc_daily, window: int | None = N
     usdt_day = (1.0 + usdt_yield) ** (1.0 / 365.0) - 1.0
 
     btc_col = pc.pool.index(BTC_POOL[0])
-    targets = target_index(prices, window, entry, exit_threshold, pc)
+    targets = target_index(prices, window, entry, exit_threshold, pc, entry_window, exit_window)
     base_net, _ = net_returns(prices, held_columns(targets, pc), cost_rate)
 
-    warmup = dates[window]
+    warmup = dates[warm]
     gaps = pd.Series(dates, index=dates).diff().dt.days
     pairs = [(dates[i - 1], dates[i]) for i in range(1, n)
              if pd.notna(gaps.iloc[i]) and gaps.iloc[i] >= min_gap_days]
@@ -530,13 +575,15 @@ def _monthly_win_rate(nav: np.ndarray, bench: np.ndarray, dates: pd.DatetimeInde
 
 
 def engine(prices: np.ndarray, window: int, entry: float, exit_threshold: float,
-           cost_rate: float = COST_PER_SIDE, pool: Pool | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+           cost_rate: float = COST_PER_SIDE, pool: Pool | None = None,
+           entry_window: int | None = None, exit_window: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """全历史信号：(目标列号, 滞后持有列号, 净收益, 换手额)。
 
     参数网格每换一次阈值就要重跑一遍状态机，但只有这一步和参数有关，
     后面的分段统计都是在净收益数组上切片，所以寻优不额外吃性能。
     """
-    holds = target_index(prices, int(window), float(entry), float(exit_threshold), pool)
+    holds = target_index(prices, int(window), float(entry), float(exit_threshold), pool,
+                         entry_window, exit_window)
     held = held_columns(holds, pool)
     net, turnover = net_returns(prices, held, cost_rate)
     return holds, held, net, turnover
@@ -546,19 +593,22 @@ def performance(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None 
                 entry: float | None = None, exit_threshold: float | None = None,
                 cost_rate: float = COST_PER_SIDE,
                 years: float | None = None, start_date: str | None = None,
-                pool: Pool | None = None, net_override: np.ndarray | None = None) -> dict:
+                pool: Pool | None = None, net_override: np.ndarray | None = None,
+                entry_window: int | None = None, exit_window: int | None = None) -> dict:
     """只算指标不算明细，给参数对比与网格寻优复用（一次调用约 2ms）。
 
     参数为空时取池配置的默认值；start_date 为空表示不裁起点（从热身期末开始），
     由调用方决定是否传池起点——直接在这里兑底会用 start_date 把 years 挡掉。
+    热身期取三窗最大值：三个窗口都出涨幅之后才可能有信号。
     """
     pc = pool or ASHARE
     window = pc.window if window is None else window
     entry = pc.entry if entry is None else entry
     exit_threshold = pc.exit_threshold if exit_threshold is None else exit_threshold
-    check(window, entry, exit_threshold, cost_rate)
-    holds, held, net_all, turnover_all = engine(prices, window, entry, exit_threshold, cost_rate, pc)
-    lo = window_start(dates, years, start_date, int(window))
+    check(window, entry, exit_threshold, cost_rate, entry_window, exit_window)
+    holds, held, net_all, turnover_all = engine(prices, window, entry, exit_threshold, cost_rate, pc,
+                                                entry_window, exit_window)
+    lo = window_start(dates, years, start_date, max(windows(window, entry_window, exit_window)))
     span = slice(lo, len(dates))
     if net_override is not None and len(net_override) != len(dates):
         raise ValueError("net_override 必须与完整行情等长")
@@ -594,7 +644,8 @@ def spans(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None = None
           entry: float | None = None, exit_threshold: float | None = None,
           cost_rate: float = COST_PER_SIDE,
           years_list: tuple[int, ...] | None = None, pool: Pool | None = None,
-          net_override: np.ndarray | None = None) -> list[dict]:
+          net_override: np.ndarray | None = None,
+          entry_window: int | None = None, exit_window: int | None = None) -> list[dict]:
     """各周期（最近 N 年 / 0 表示全部）的区间总收益，给页面周期按钮直接用。
 
     只复用 performance（一次约 2ms），不构造净值序列与逐笔——按钮上只要两个数。
@@ -607,7 +658,8 @@ def spans(prices: np.ndarray, dates: pd.DatetimeIndex, window: int | None = None
         perf = performance(prices, dates, window, entry, exit_threshold, cost_rate,
                            years=int(years) or None,
                            start_date=None if years else pc.start, pool=pc,
-                           net_override=net_override)
+                           net_override=net_override,
+                           entry_window=entry_window, exit_window=exit_window)
         nav = perf["nav"]
         out.append({
             "years": int(years),
@@ -623,7 +675,8 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
         exit_threshold: float | None = None, cost_rate: float = COST_PER_SIDE,
         years: float | None = None, start_date: str | None = None, detail: bool = True,
         pool: Pool | None = None, net_override: np.ndarray | None = None,
-        holiday_rows: list[dict] | None = None) -> dict:
+        holiday_rows: list[dict] | None = None,
+        entry_window: int | None = None, exit_window: int | None = None) -> dict:
     """双动量轮动回测主入口，返回前端可直接渲染的结构。
 
     信号一律在完整历史上算完再裁窗口，否则窗口首日会被热身期污染。
@@ -636,18 +689,20 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
     window = pc.window if window is None else window
     entry = pc.entry if entry is None else entry
     exit_threshold = pc.exit_threshold if exit_threshold is None else exit_threshold
+    rank_w, entry_w, exit_w = windows(int(window), entry_window, exit_window)
     missing = [code for code in pc.all_codes if code not in closes.columns]
     if missing:
         raise ValueError(f"缺少指数数据: {', '.join(missing)}")
-    if len(closes) <= window + 1:
-        raise ValueError(f"指数数据不足，至少需要 {window + 2} 个共同交易日")
+    if len(closes) <= max(rank_w, entry_w, exit_w) + 1:
+        raise ValueError(f"指数数据不足，至少需要 {max(rank_w, entry_w, exit_w) + 2} 个共同交易日")
     dates = closes.index
     prices = closes[pc.all_codes].to_numpy(dtype=float)
 
-    base = performance(prices, dates, window, entry, exit_threshold, cost_rate, years, start_date, pc)
+    base = performance(prices, dates, window, entry, exit_threshold, cost_rate, years, start_date, pc,
+                       entry_window=entry_window, exit_window=exit_window)
     perf = base if net_override is None else performance(
         prices, dates, window, entry, exit_threshold, cost_rate, years, start_date, pc,
-        net_override=net_override)
+        net_override=net_override, entry_window=entry_window, exit_window=exit_window)
     lo = perf["lo"]
     span = slice(lo, len(dates))
     window_dates = dates[span]
@@ -688,10 +743,13 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
             "bond": pc.bond,
             "pool_key": pc.key,
             "window": int(window),
+            "entry_window": entry_w,
+            "exit_window": exit_w,
             "entry": float(entry),
             "exit_threshold": float(exit_threshold),
             "cost_rate": float(cost_rate),
-            "rule": rule_text(int(window), float(entry), float(exit_threshold), pc.bond_label),
+            "rule": rule_text(int(window), float(entry), float(exit_threshold), pc.bond_label,
+                              entry_window, exit_window),
             "signal_lag_days": 1,
             "net_source": "baseline" if net_override is None else "holiday_overlay",
         },
@@ -728,7 +786,8 @@ def run(closes: pd.DataFrame, window: int | None = None, entry: float | None = N
         (f"开仓{entry * 50:.2f}%", {"entry": entry * 0.5}),
         (f"开仓{entry * 200:.2f}%", {"entry": entry * 2}),
     ):
-        params = {"window": window, "entry": entry, "exit_threshold": exit_threshold, "cost_rate": cost_rate}
+        params = {"window": window, "entry_window": entry_window, "exit_window": exit_window,
+                  "entry": entry, "exit_threshold": exit_threshold, "cost_rate": cost_rate}
         params.update(override)
         try:
             other = performance(prices, dates, years=years, start_date=start_date, pool=pc, **params)
@@ -849,7 +908,9 @@ if __name__ == "__main__":
                            f"={row[col]:.4f}" for col in columns[3:-1]) + f" n={int(row.switches)}")
     else:
         for name, item in PRESETS.items():
-            perf = performance(prices, dates, item["window"], item["entry"], item["exit_threshold"])
+            perf = performance(prices, dates, item["window"], item["entry"], item["exit_threshold"],
+                               entry_window=item.get("entry_window"),
+                               exit_window=item.get("exit_window"))
             print(_row_text(f"{name} {item['label']}", {**perf, "stats": perf["stats"]}))
         for window in (19, 20, 21):
             perf = performance(prices, dates, window, ENTRY, 0.0)

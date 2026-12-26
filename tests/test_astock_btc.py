@@ -118,7 +118,7 @@ def test_btc_presets_are_baseline_and_holiday_variant():
     assert (base["window"], base["entry"], base["exit_threshold"]) == \
         (holiday["window"], holiday["entry"], holiday["exit_threshold"])
     assert holiday["holiday_window"] == momentum.HOLIDAY_NATURAL_WINDOW
-    assert set(momentum.PRESETS) == {"reference", "optimized"}
+    assert set(momentum.PRESETS) == {"reference", "optimized", "three_window"}
     with pytest.raises(ValueError, match="unknown preset"):
         momentum.preset("o1e24")                 # 不传池 = A 股，没有长假档
 

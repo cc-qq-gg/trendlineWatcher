@@ -50,6 +50,8 @@ def _args() -> dict:
     out: dict = {}
     for name, cast in (
         ("window", int),
+        ("entry_window", int),
+        ("exit_window", int),
         ("entry", float),
         ("exit_threshold", float),
         ("cost_rate", float),
@@ -192,6 +194,8 @@ def api_momentum():
         result = service.momentum_view(
             preset=args.get("preset", "optimized"),
             window=args.get("window"),
+            entry_window=args.get("entry_window"),
+            exit_window=args.get("exit_window"),
             entry=args.get("entry"),
             exit_threshold=args.get("exit_threshold"),
             cost_rate=args.get("cost_rate"),
@@ -215,6 +219,8 @@ def api_btc():
         result = service.btc_view(
             preset=args.get("preset", "baseline"),
             window=args.get("window"),
+            entry_window=args.get("entry_window"),
+            exit_window=args.get("exit_window"),
             entry=args.get("entry"),
             exit_threshold=args.get("exit_threshold"),
             cost_rate=args.get("cost_rate"),

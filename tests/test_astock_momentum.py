@@ -203,6 +203,7 @@ def test_monthly_win_rate_uses_month_ends_not_next_month_starts():
 @pytest.mark.parametrize("bad", [
     {"window": 1}, {"window": 2.5}, {"entry": 0.9}, {"exit_threshold": -0.9},
     {"cost_rate": 0.05}, {"entry": float("nan")},
+    {"entry_window": 1}, {"entry_window": 2.5}, {"exit_window": 300},
 ])
 def test_check_rejects_out_of_range(bad):
     params = {"window": 20, "entry": 0.0375, "exit_threshold": 0.0, "cost_rate": COST}
@@ -326,3 +327,82 @@ def test_spans_uses_the_documented_button_order():
     })
     spans = momentum.spans(prices, dates, WIN, ENTRY, EXIT, COST)
     assert [row["years"] for row in spans] == list(momentum.SPAN_YEARS)
+
+
+# ---------------- 三窗（排序 / 开仓 / 平仓窗独立） ----------------
+
+def test_three_window_defaults_to_single_window():
+    """不传开/平仓窗、或传与排序窗相同的值，结果必须与单窗逐日一致。"""
+    n = 150
+    rng = np.random.default_rng(7)
+    _, prices = frame(**{
+        "sz.399006": 100 * np.cumprod(1 + rng.normal(0.0005, 0.02, n)),
+        "513100_PX": 100 * np.cumprod(1 + rng.normal(0.0004, 0.015, n)),
+        "sh.000012": 100 * 1.0001 ** np.arange(n),
+    })
+    base = momentum.target_index(prices, 5, 0.02, -0.005)
+    same = momentum.target_index(prices, 5, 0.02, -0.005, entry_window=5, exit_window=5)
+    assert np.array_equal(base, same)
+
+
+def test_three_window_entry_gate_uses_its_own_window():
+    """排序窗 2 日 +10% 排第一，但开仓窗 3 日 -8.3% 不过 2% 线 → 不开仓（单窗会开）。"""
+    n = 12
+    _, prices = frame(**{
+        "sz.399006": [100, 120, 100, 100, 110] + [110] * (n - 5),
+        "513100_PX": [100] * n,
+        "sh.000012": [100] * n,
+    })
+    single = momentum.target_index(prices, 2, 0.02, -0.005)
+    three = momentum.target_index(prices, 2, 0.02, -0.005, entry_window=3, exit_window=2)
+    assert single[4] == 0, "单窗：排序=开仓=2 日，+10% 过线"
+    assert three[4] == -1, "三窗：开仓窗 3 日涨幅 110/120-1=-8.3%，不过 2% 线"
+
+
+def test_three_window_exit_gate_uses_its_own_window():
+    """持仓中排序窗 2 日 +4% 仍居首，但平仓窗 4 日 -13.3% 跌破 3% → 平仓（单窗会留）。"""
+    n = 12
+    _, prices = frame(**{
+        "sz.399006": [100, 120, 100, 100, 104, 104] + [104] * (n - 6),
+        "513100_PX": [100] * n,
+        "sh.000012": [100] * n,
+    })
+    single = momentum.target_index(prices, 2, 0.02, 0.03)
+    three = momentum.target_index(prices, 2, 0.02, 0.03, entry_window=2, exit_window=4)
+    assert single[4] == 0 and single[5] == 0, "单窗：2 日 +4% 跑赢 3% 平仓线，继续持有"
+    assert three[4] == 0, "三窗：第 4 天 2 日 +4% 过 2% 开仓线，买入"
+    assert three[5] == -1, "三窗：第 5 天平仓窗 4 日涨幅 104/120-1=-13.3%，跌破 3% 线平仓"
+
+
+def test_three_window_preset_and_rule_text():
+    assert list(momentum.PRESETS) == ["reference", "optimized", "three_window"]
+    item = momentum.preset("three_window")
+    assert (item["window"], item["entry_window"], item["exit_window"]) == (20, 18, 20)
+    assert (item["entry"], item["exit_threshold"]) == (0.025, 0.01)
+
+    text = momentum.rule_text(20, 0.025, 0.01, entry_window=18, exit_window=20)
+    assert "18日涨幅>+2.50%" in text and "20日涨幅跌破+1.00%" in text
+    assert momentum.rule_text(20, 0.0275, 0.0) == \
+        "20日涨幅排名第一且>+2.75%时持有，失去第一或跌破+0.00%平仓，空仓持国债指数"
+
+
+def test_run_carries_three_window_meta_and_is_json_safe():
+    import json
+    n = 120
+    dates = pd.bdate_range("2020-01-01", periods=n, name="trade_date")
+    rng = np.random.default_rng(11)
+    closes = pd.DataFrame({
+        "sz.399006": 100 * np.cumprod(1 + rng.normal(0.001, 0.02, n)),
+        "513100_PX": 100 * np.cumprod(1 + rng.normal(0.0008, 0.015, n)),
+        "sh.000012": 100 * 1.0001 ** np.arange(n),
+    }, index=dates)[momentum.ALL_CODES]
+    item = momentum.preset("three_window")
+    result = momentum.run(closes, window=item["window"], entry=item["entry"],
+                          exit_threshold=item["exit_threshold"],
+                          entry_window=item["entry_window"], exit_window=item["exit_window"],
+                          start_date=None)
+    json.dumps(result, allow_nan=False)
+    meta = result["meta"]
+    assert (meta["window"], meta["entry_window"], meta["exit_window"]) == (20, 18, 20)
+    assert "18日涨幅" in meta["rule"]
+    assert result["sensitivity"], "敏感性（改一个参数，其余不动）要继续出数"
