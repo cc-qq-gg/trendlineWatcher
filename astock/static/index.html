@@ -699,6 +699,50 @@ function drawRelations(data) {
     }));
   }
 
+  // 底部附图：沪深300 股债利差（盈利收益率−10Y）+ 均线/±2σ + 信号水平线。
+  // 同一个 chart 实例的 pane 天然共享 timeScale 与十字线，区间切换不用写同步代码；
+  // 后端滚动统计先全历史算完再按 start 裁，均线热身段下发 null，这里直接跳过不画。
+  const spread = data.spread;
+  if (spread && spread.points && spread.points.length) {
+    const SPREAD_LINES = [
+      ['points', '利差', '#58a6ff', 2],
+      ['ma', '均线', '#8b949e', 1],
+      ['upper', '上轨(+2σ)', '#3d4b5a', 1],
+      ['lower', '下轨(-2σ)', '#3d4b5a', 1],
+    ];
+    let spreadHead = null;
+    SPREAD_LINES.forEach(([key, name, color, width]) => {
+      const line = chart.addSeries(LWC.LineSeries, {
+        color, lineWidth: width, priceLineVisible: false, lastValueVisible: false,
+        title: key === 'points' ? '股债利差（%）' : '',
+        priceFormat: { type: 'custom', formatter: (v) => v.toFixed(1) },
+      }, 1);
+      const body = [];
+      spread.points.forEach((point, i) => {
+        const value = key === 'points' ? point.v : spread[key][i];
+        if (value !== null && value !== undefined) body.push({ time: point.t / 1000, value });
+      });
+      line.setData(body);
+      S.relSeries['spread_' + key] = line;      // 重画时随其余序列一起移除
+      if (key === 'points') spreadHead = line;
+    });
+    (spread.signals || []).forEach((price) => spreadHead.createPriceLine({
+      price,
+      color: '#e3b341',
+      lineWidth: 1,
+      lineStyle: LWC.LineStyle?.Dashed ?? 2,
+      axisLabelVisible: true,
+      title: '信号',
+    }));
+    // 主图:利差 = 2:0.9；同帧设比例可能没进布局，下一帧补一次（双动量那边同理）
+    const fitRelPanes = () => {
+      chart.panes()[0]?.setStretchFactor(2);
+      chart.panes()[1]?.setStretchFactor(0.9);
+    };
+    fitRelPanes();
+    requestAnimationFrame(fitRelPanes);
+  }
+
   S.relAligned = { dates, aligned };
   chart.timeScale().fitContent();
 }

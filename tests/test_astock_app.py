@@ -130,6 +130,37 @@ def test_momentum_detail_flag_skips_the_heavy_blocks(client):
     assert body["metrics"][0]["code"] == "STRATEGY"
 
 
+def test_relations_ships_the_hs300_spread_block(client):
+    """附图序列：四个数组与点列等长，均线热身段是 null 而不是 NaN，窗口不早于主图 start。"""
+    body = client.get("/biga/api/relations").get_json()
+    spread = body["spread"]
+
+    assert spread["points"], "临时库带周频 PE + 日频 10Y，利差该算得出来"
+    n = len(spread["points"])
+    assert all(len(spread[key]) == n for key in ("ma", "upper", "lower"))
+    first = pd.Timestamp(spread["points"][0]["t"], unit="ms").strftime("%Y-%m-%d")
+    assert body["meta"]["start"] is None or first >= body["meta"]["start"]
+    cut = client.get("/biga/api/relations?start=2019-09-02").get_json()["spread"]
+    cut_first = pd.Timestamp(cut["points"][0]["t"], unit="ms").strftime("%Y-%m-%d")
+    assert cut_first >= "2019-09-02" and len(cut["points"]) < n, "窗口与主图同裁"
+    assert spread["signals"] == list(relation.SPREAD_SIGNALS)
+    assert spread["ma"][:relation.SPREAD_MA_WINDOW - 1] == [None] * (relation.SPREAD_MA_WINDOW - 1)
+    json.dumps(body, allow_nan=False)
+
+
+def test_relations_without_erp_skip_the_spread_block(client):
+    """利差只跟着 ERP 请求走：没要估值序列的调用不该肥 payload。"""
+    body = client.get("/biga/api/relations?codes=sh.000001,sz.399006").get_json()
+    assert "spread" not in body
+
+
+def test_spread_pane_is_drawn_on_the_relation_chart(client):
+    """附图在指数关系页的第二个 pane：与主图同 chart 实例，时间轴/十字线自动联动。"""
+    page = client.get("/biga/").get_data(as_text=True)
+    assert "data.spread" in page and "股债利差（%）" in page
+    assert "spread_" in page, "利差序列挂进 relSeries，重画/切区间时随其余序列一起移除"
+
+
 def test_momentum_carries_span_returns_for_the_range_buttons(client):
     """周期按钮要在一次请求里就拿到全部区间的收益，不能靠前端再发 5 次回测。"""
     body = client.get("/biga/api/momentum?years=1").get_json()

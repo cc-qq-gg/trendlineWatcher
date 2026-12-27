@@ -30,6 +30,11 @@ PERCENTILE_YEARS = 10
 MIN_SAMPLES = 12                       # 滚动窗口里最少样本数，不足就跳过该点
 ERP_MAX_GAP_DAYS = 7                   # 10Y 缺价时允许回溯的最大天数
 DEFAULT_PERIODS = ("5", "10", "20", "max")
+# 双动量附图：利差均线/±2σ 的滚动窗。样本是周频 PE（≈52 个/年），60 个 ≈ 14 个月；
+# 再短上下轨会贴着线抖，再长在现有样本长度（2016-12 起）里热身段就把窗口吃光。
+SPREAD_MA_WINDOW = 60
+SPREAD_SIGMA = 2.0
+SPREAD_SIGNALS = (6.0, 5.5)            # 图上的两条信号水平线（%），前端画 price line 用
 # 默认进关系图的三条：上证（大盘情绪）+ 沪深300（宽基收益）+ 股债性价比（估值水位），
 # 其余（创业板 / PE / PMI）留作可选项，避免一上来六条线挤在 0–100 的右轴上。
 DEFAULT_CODES = ("sh.000001", "sh.000300", "HS300_ERP")
@@ -119,6 +124,42 @@ def derive_erp(pe: tuple, yields: tuple, max_gap_days: int = ERP_MAX_GAP_DAYS) -
     return out_dates, out_values
 
 
+def spread(pe: tuple, yields: tuple, start_date: str | None = None, end_date: str | None = None,
+           ma_window: int = SPREAD_MA_WINDOW, sigma: float = SPREAD_SIGMA) -> dict:
+    """股债利差附图序列：ERP 全历史算完 → 滚动均线/±2σ → 再按窗口裁。
+
+    滚动统计必须在裁窗口之前算完，跟分位同一个道理：裁完再算，窗口首日的均线
+    没有回看样本，开头一截均线/轨道是说谎的。样本是周频 PE，均线窗按样本数计。
+    """
+    dates, values = derive_erp(pe, yields) if len(pe) == 2 and len(yields) == 2 else \
+        (np.empty(0, "datetime64[ns]"), np.empty(0))
+    empty = {"points": [], "ma": [], "upper": [], "lower": [], "signals": list(SPREAD_SIGNALS),
+             "ma_window": int(ma_window)}
+    if dates.size == 0:
+        return empty
+    series = pd.Series(values, index=pd.DatetimeIndex(dates)).sort_index()
+    roll = series.rolling(int(ma_window))
+    ma, std = roll.mean(), roll.std(ddof=1)
+    upper, lower = ma + sigma * std, ma - sigma * std
+
+    lo = int(dates.searchsorted(np.datetime64(pd.Timestamp(start_date).to_datetime64()), side="left")) if start_date else 0
+    hi = int(dates.searchsorted(np.datetime64(pd.Timestamp(end_date).to_datetime64()), side="right")) if end_date else dates.size
+    kept = dates[lo:hi]
+
+    def aligned(arr):
+        """NaN 转 None：均线热身段 JSON 不接受 NaN，前端遇到 null 自己断线。"""
+        return [None if not np.isfinite(v) else float(v) for v in arr[lo:hi]]
+
+    return {
+        "points": payload.points(kept, series.to_numpy(dtype=float)[lo:hi]),
+        "ma": aligned(ma.to_numpy()),
+        "upper": aligned(upper.to_numpy()),
+        "lower": aligned(lower.to_numpy()),
+        "signals": list(SPREAD_SIGNALS),
+        "ma_window": int(ma_window),
+    }
+
+
 # ---------------- 组装 ----------------
 
 def build(codes: list[str] | None = None, start_date: str | None = None,
@@ -172,7 +213,7 @@ def build(codes: list[str] | None = None, start_date: str | None = None,
 
     stamps = [point["t"] for item in series_out for point in item["points"]]
     latest = pd.Timestamp(max(stamps), unit="ms") if stamps else None
-    return {
+    out = {
         "meta": {
             "start": start_date,
             "end": latest.strftime("%Y-%m-%d") if latest is not None else None,
@@ -181,6 +222,11 @@ def build(codes: list[str] | None = None, start_date: str | None = None,
         },
         "series": series_out,
     }
+    # 股债利差附图：只在要了 ERP 的请求里附带，窗口与主图同裁（滚动统计仍先全历史算完）
+    if "HS300_ERP" in wanted:
+        out["spread"] = spread(loaded.get("HS300_PE", ()), loaded.get("CN10Y", ()),
+                               start_date=start_date)
+    return out
 
 
 def latest_reads(codes: list[str] | None = None, path: str | Path = data.DEFAULT_PATH) -> list[dict]:

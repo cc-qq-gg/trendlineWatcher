@@ -134,6 +134,44 @@ def test_erp_returns_empty_without_inputs():
     assert relation.derive_erp(empty, empty)[0].size == 0
 
 
+# ---------------- 股债利差附图 ----------------
+
+def test_spread_rolls_stats_over_the_full_history_before_the_cut():
+    """裁窗口只减点数，不能改已有日期的均线 —— 否则窗口起点会被热身期污染。"""
+    days = pd.bdate_range("2015-01-01", periods=1200)
+    pe = (days[::5].to_numpy(), 12.0 + 0.4 * np.sin(np.arange(days[::5].size) / 7.0))
+    yields = (days.to_numpy(), np.full(days.size, 2.5))
+
+    full = relation.spread(pe, yields)
+    cut = relation.spread(pe, yields, start_date="2017-01-02")
+
+    assert 0 < len(cut["points"]) < len(full["points"])
+    lookup = {point["t"]: value for point, value in zip(full["points"], full["ma"])}
+    assert all(value == pytest.approx(lookup[point["t"]], abs=1e-9)
+               for point, value in zip(cut["points"], cut["ma"]) if value is not None)
+
+
+def test_spread_warms_up_then_tracks_the_series():
+    days = pd.bdate_range("2015-01-01", periods=40)
+    pe = (days.to_numpy(), np.full(days.size, 12.5))     # 盈利收益率 8.0，恒定
+    yields = (days.to_numpy(), np.linspace(2.0, 2.1, days.size))   # ERP ≈ 5.9~6.0
+
+    out = relation.spread(pe, yields, ma_window=10)
+
+    n = len(out["points"])
+    assert n == days.size
+    assert out["ma"][:9] == [None] * 9, "热身段下发 null，前端自己断线"
+    assert all(value is not None for value in out["ma"][9:])
+    assert out["ma"][-1] == pytest.approx(float(np.mean(8.0 - yields[1][-10:])), abs=1e-3)
+    assert out["upper"][-1] > out["ma"][-1] > out["lower"][-1]
+    assert out["signals"] == list(relation.SPREAD_SIGNALS) and out["ma_window"] == 10
+
+
+def test_spread_is_empty_without_inputs():
+    out = relation.spread((), ())
+    assert out["points"] == [] and out["ma"] == [] and out["signals"] == list(relation.SPREAD_SIGNALS)
+
+
 # ---------------- 组装 ----------------
 
 @pytest.fixture()
