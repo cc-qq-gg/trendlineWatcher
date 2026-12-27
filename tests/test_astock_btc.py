@@ -105,6 +105,9 @@ def test_btc_pool_rotation_holds_bitcoin_and_reports_its_own_pool():
     assert top["bond_pct"] < 0.1, "BTC 一路上涨，不应该长期抱着国债指数"
     assert {row["code"] for row in result["episodes"]} <= {"BTC", "sz.399006", "sh.000012"}
     assert any(row["code"] == "BTC" for row in result["episodes"])
+    # 页面顶部「当前持仓」就拿这一段：BTC 一路上涨，末段必须是未平仓的 BTC
+    last = result["episodes"][-1]
+    assert last["closed"] is False and last["code"] == "BTC"
     json.dumps(result, allow_nan=False)
 
 

@@ -56,6 +56,13 @@ def test_index_serves_the_static_page(client):
     assert "A 股指数".encode() in resp.data
 
 
+def test_index_carries_the_current_holding_slot(client):
+    """顶部「当前持仓」由 episodes[-1] 渲染：不能在页头用静态规则脚注冒充状态。"""
+    page = client.get("/biga/").data.decode()
+    assert 'id="momHolding"' in page
+    assert "renderHolding" in page
+
+
 def test_meta_reports_catalog_presets_and_coverage(client):
     resp = client.get("/biga/api/meta")
     body = resp.get_json()
@@ -105,6 +112,16 @@ def test_momentum_matches_the_engine_and_is_json_safe(client):
     assert len(body["metrics"]) == len(body["series"]) == len(momentum.ALL_CODES) + 1
     assert body["drawdown"] and all(point["v"] <= 0 for point in body["drawdown"])
     json.dumps(body, allow_nan=False)
+
+
+def test_momentum_last_episode_is_the_open_holding(client):
+    """当前持仓＝最后一笔未平仓段：closed=False，带标的、开仓日、已持天数与浮动收益。"""
+    body = client.get("/biga/api/momentum").get_json()
+
+    last = body["episodes"][-1]
+    assert last["closed"] is False
+    assert last["close_date"] == body["meta"]["end"]
+    assert {"code", "open_date", "days", "net_ret", "in_pool"} <= set(last)
 
 
 def test_momentum_detail_flag_skips_the_heavy_blocks(client):

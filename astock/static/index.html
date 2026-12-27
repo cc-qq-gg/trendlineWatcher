@@ -36,6 +36,15 @@
   .badge { padding: 1px 7px; border-radius: 10px; font-size: 11px; border: 1px solid; }
   .badge.warn { color: #e3b341; border-color: #5c4813; background: #2b2410; }
   .badge.ok { color: #3fb950; border-color: #238636; background: #12261a; }
+  /* 当前持仓：数据算出来的状态，和页头「空仓持 国债指数」那条静态规则脚注分开放 */
+  .hold { display: inline-block; padding: 2px 10px; border: 1px solid #2f6da3; border-radius: 11px;
+    background: #16283c; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+  .hold[hidden] { display: none; }
+  .hold .k { color: var(--dim); font-size: 11px; letter-spacing: .4px; margin-right: 4px; }
+  .hold b { font-weight: 600; }
+  .hold .dim { color: var(--dim); }
+  .hold .pos { color: var(--up); }
+  .hold .neg { color: var(--down); }
   button, select, input { background: #1b242d; color: var(--text); border: 1px solid var(--line);
     border-radius: 5px; padding: 4px 10px; cursor: pointer; font-size: 12px;
     font-family: inherit; }
@@ -212,6 +221,7 @@
 
 <main id="viewMom">
   <div class="bar">
+    <span class="hold" id="momHolding" hidden></span>
     <span class="k">区间</span>
     <div class="chips" id="momRanges"></div>
     <div class="spacer"></div>
@@ -414,6 +424,8 @@ function applyMomTab(tab, options = {}) {
   el('momCards').innerHTML = '';
   el('momKpiHint').textContent = '';
   el('momLegend').textContent = '—';
+  el('momHolding').hidden = true;
+  el('momHolding').innerHTML = '';
 
   if (options.quiet) return;
   const data = S.mom[S.momTab];
@@ -812,10 +824,12 @@ async function loadMomentum() {
   } catch (err) {
     if (tab !== S.momTab) return;
     el('momLegend').innerHTML = `<span style="color:#ef5350">${err.message}</span>`;
+    el('momHolding').hidden = true;
   }
 }
 
 function drawMomentum(data) {
+  renderHolding(data);
   renderMomCards(data);
   renderHoliday(data);
   renderRangeSpans(data);
@@ -941,6 +955,24 @@ function renderHoliday(data) {
     + ` · 全样本 ${fmtPct(info.base_total)} → <b>${fmtPct(info.total)}</b> `
     + `<span style="color:${color}">${info.delta >= 0 ? '+' : ''}${(info.delta * 100).toFixed(1)}pp</span>`
     + ` · 空仓计息 ${(info.usdt_yield * 100).toFixed(1)}%/年`;
+}
+
+// 当前持仓＝最后一笔未平仓段（episodes[-1].closed=false）：标的、开仓日、已持交易日与
+// 浮动收益（只扣开仓成本、没扣平仓成本）。空仓段 code 是国债，标「当前空仓」。
+function renderHolding(data) {
+  const box = el('momHolding');
+  const eps = data.episodes || [];
+  const last = eps[eps.length - 1];
+  if (!last || last.closed) { box.hidden = true; box.innerHTML = ''; return; }
+  const name = SHORT[last.code] || last.code;
+  const head = last.in_pool
+    ? `<span class="k">当前持仓</span><b>${name}</b>`
+    : `<span class="k">当前空仓</span><b>持 ${name}</b>`;
+  const ret = last.net_ret;
+  const tail = (ret === null || ret === undefined) ? ''
+    : `<span class="${sign(ret)}"> · ${ret >= 0 ? '浮盈' : '浮亏'} ${ret >= 0 ? '+' : ''}${(ret * 100).toFixed(2)}%</span>`;
+  box.innerHTML = `${head}<span class="dim"> · 自 ${last.open_date} 起 ${last.days} 个交易日</span>${tail}`;
+  box.hidden = false;
 }
 
 function renderMomCards(data) {
