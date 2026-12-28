@@ -505,21 +505,15 @@ function relChart() {
     // minBarSpacing 默认 0.5：12 年 3132 根塞进 390px 需要 0.12px/根，被夹住后
     // fitContent 只能显示最近两三年，横轴看着像「被裁掉了」
     timeScale: { borderColor: '#1f262e', rightOffset: 2, minBarSpacing: 0.02 },
-    crosshair: { mode: relCrossMode() },
+    crosshair: { mode: LWC.CrosshairMode.Normal },
   });
   chart.subscribeCrosshairMove(onRelHover);
   S.relChart = chart;
   return chart;
 }
 
-/* 悬浮提示默认关闭（页面上有开关），关掉时连十字线一起收起来 */
-function relCrossMode() {
-  const mode = LWC.CrosshairMode || {};
-  return S.relTip ? (mode.Normal ?? 0) : (mode.Hidden ?? 2);
-}
-
+/* 十字线始终是 Normal：图表交互不受「悬浮提示」开关影响，复选框只管浮窗数值要不要弹 */
 function applyRelTip() {
-  if (S.relChart) S.relChart.applyOptions({ crosshair: { mode: relCrossMode() } });
   if (!S.relTip) hideRelTip();
 }
 
@@ -702,6 +696,7 @@ function drawRelations(data) {
   // 底部附图：沪深300 股债利差（盈利收益率−10Y）+ 均线/±2σ + 信号水平线。
   // 同一个 chart 实例的 pane 天然共享 timeScale 与十字线，区间切换不用写同步代码；
   // 后端滚动统计先全历史算完再按 start 裁，均线热身段下发 null，这里直接跳过不画。
+  // 图上不加任何文字标注（序列标题、信号线文字/轴标签一律不画），保持副图干净。
   const spread = data.spread;
   if (spread && spread.points && spread.points.length) {
     const SPREAD_LINES = [
@@ -714,7 +709,6 @@ function drawRelations(data) {
     SPREAD_LINES.forEach(([key, name, color, width]) => {
       const line = chart.addSeries(LWC.LineSeries, {
         color, lineWidth: width, priceLineVisible: false, lastValueVisible: false,
-        title: key === 'points' ? '股债利差（%）' : '',
         priceFormat: { type: 'custom', formatter: (v) => v.toFixed(1) },
       }, 1);
       const body = [];
@@ -731,8 +725,8 @@ function drawRelations(data) {
       color: '#e3b341',
       lineWidth: 1,
       lineStyle: LWC.LineStyle?.Dashed ?? 2,
-      axisLabelVisible: true,
-      title: '信号',
+      axisLabelVisible: false,
+      title: '',
     }));
     // 主图:利差 = 2:0.9；同帧设比例可能没进布局，下一帧补一次（双动量那边同理）
     const fitRelPanes = () => {

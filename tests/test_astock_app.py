@@ -157,8 +157,11 @@ def test_relations_without_erp_skip_the_spread_block(client):
 def test_spread_pane_is_drawn_on_the_relation_chart(client):
     """附图在指数关系页的第二个 pane：与主图同 chart 实例，时间轴/十字线自动联动。"""
     page = client.get("/biga/").get_data(as_text=True)
-    assert "data.spread" in page and "股债利差（%）" in page
+    assert "data.spread" in page
     assert "spread_" in page, "利差序列挂进 relSeries，重画/切区间时随其余序列一起移除"
+    assert "'股债利差（%）'" not in page and "'信号'" not in page, "副图不叠加文字标注"
+    # 十字线始终开：开关只控制浮窗数值，不再把 crosshair 切成 Hidden
+    assert "CrosshairMode.Hidden" not in page and "relCrossMode" not in page
 
 
 def test_momentum_carries_span_returns_for_the_range_buttons(client):
