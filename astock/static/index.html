@@ -499,9 +499,10 @@ function relChart() {
       scaleMargins: { top: 0.02, bottom: 0.02 },
       tickMarkDensity: 10,
     },
-    // 和 bigA 一样只看不拖：关掉滚轮缩放，移动端竖向滑动还能把页面滚下去
-    handleScroll: false,
-    handleScale: false,
+    // 支持缩放：滚轮/双指缩放 + 横向拖动平移都开。但关掉竖向触摸拖动（vertTouchDrag），
+    // 否则移动端在图上竖滑会平移图表而不是把页面滚下去——关系图是整页主滚动内容，必须让位。
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+    handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true },
     // minBarSpacing 默认 0.5：12 年 3132 根塞进 390px 需要 0.12px/根，被夹住后
     // fitContent 只能显示最近两三年，横轴看着像「被裁掉了」
     timeScale: { borderColor: '#1f262e', rightOffset: 2, minBarSpacing: 0.02 },

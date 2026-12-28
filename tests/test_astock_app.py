@@ -164,6 +164,14 @@ def test_spread_pane_is_drawn_on_the_relation_chart(client):
     assert "CrosshairMode.Hidden" not in page and "relCrossMode" not in page
 
 
+def test_relation_chart_enables_zoom_but_keeps_page_scroll(client):
+    """关系图要能缩放（滚轮/双指），但竖向触摸拖动必须关，否则移动端整页滚不动。"""
+    page = client.get("/biga/").get_data(as_text=True)
+    assert "handleScale: { mouseWheel: true, pinch: true" in page, "缩放开关要开"
+    assert "vertTouchDrag: false" in page, "竖向拖动让位给页面滚动"
+    assert "handleScroll: false" not in page and "handleScale: false" not in page, "旧的完全禁拖要清干净"
+
+
 def test_momentum_carries_span_returns_for_the_range_buttons(client):
     """周期按钮要在一次请求里就拿到全部区间的收益，不能靠前端再发 5 次回测。"""
     body = client.get("/biga/api/momentum?years=1").get_json()
