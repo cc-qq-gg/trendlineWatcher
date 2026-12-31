@@ -79,6 +79,15 @@
     border-bottom: 1px solid var(--line); }
   #chartRel, #chartMom { flex: 1; min-height: 0; }
   .chart-wrap { position: relative; }
+  /* 窄信号条：贴在利差副图上沿的一条矮横带（不挡 K 线/利差线），双条件成立的时段涂红。
+     z-index 高于 LWC canvas(2) 才显示、低于 .tip(9)；pointer-events:none 不阻挡缩放/拖拽。
+     left/width/top 在 layoutRelBands 里动态对齐到绘图区（避开左价格轴）与主图 pane 底沿。 */
+  .rel-bands { position: absolute; top: 2px; left: 0; height: 7px; width: 0; z-index: 5; pointer-events: none;
+    overflow: hidden; display: none; background: rgba(255,255,255,0.05); border-radius: 2px; }
+  .rel-bands .band { position: absolute; top: 0; height: 100%; background: rgba(239,83,80,0.9); }
+  .rel-zone-key { color: var(--dim); font-size: 11px; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .rel-zone-key::before { content: ''; width: 14px; height: 5px; border-radius: 2px;
+    background: rgba(239,83,80,0.9); }
   .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 12px 3px;
     color: var(--dim); font-size: 11px; }
   .legend-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
@@ -206,9 +215,11 @@
     <label class="chip" id="relTipChip">
       <input type="checkbox" id="relTipOn"> 悬浮提示
     </label>
+    <span class="rel-zone-key">利差上方红条＝性价比分位&gt;98 且 利差&gt;6</span>
   </div>
   <div class="body rel">
     <section class="chart-wrap">
+      <div class="rel-bands" id="relBands"></div>
       <div id="chartRel"></div>
       <div class="tip" id="relTipBox" hidden></div>
     </section>
@@ -305,7 +316,7 @@ const SHORT = { 'sz.399006': '创业板指', '513100_PX': '纳指ETF', 'sh.00001
 
 const S = {
   meta: null, codes: [], relYears: 10,
-  rel: null, relChart: null, relSeries: {}, relColors: {},
+  rel: null, relChart: null, relSeries: {}, relColors: {}, relZones: [],
   relAligned: null, relTip: false,
   mom: {}, momTab: 'ashare', momChart: null, momSeries: {}, momYears: { ashare: 10, btc: 0 }, busy: false,
   // 同一份响应来回切档位不重复下载：键是参数串，值是整个响应体
@@ -509,6 +520,9 @@ function relChart() {
     crosshair: { mode: LWC.CrosshairMode.Normal },
   });
   chart.subscribeCrosshairMove(onRelHover);
+  // 色带是 DOM overlay，不随 canvas 自动跟随：缩放/平移（逻辑区间变化）与改宽时重排
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => layoutRelBands());
+  window.addEventListener('resize', () => layoutRelBands());
   S.relChart = chart;
   return chart;
 }
@@ -560,6 +574,10 @@ function windowStart() {
 }
 
 const REL_PCT_GUIDES = [20, 80];     // 分位极值参考线，抄 bigA 的 PERCENTILE_GUIDES
+// 交集区域阈值：性价比分位(0-100) > 98 且 股债利差(ERP 原值 %) > 6 → 股票相对债券双重便宜。
+// 直接吃 HS300_ERP 序列的点（v=分位, raw=利差%），判断放前端，不进后端。
+const CHEAP_PERCENTILE = 98;
+const CHEAP_SPREAD = 6;
 
 function fmtNum(value, digits = 2) {
   const number = Number(value);
@@ -612,6 +630,77 @@ function relForward(points, index, total, pick) {
     else previous = out[i];
   }
   return out;
+}
+
+// 「性价比>98 且 利差>6」的连续样本段并成区域；点来自 HS300_ERP 序列（v=分位, raw=利差%）。
+function relCheapZones(data) {
+  const erp = (data.series || []).find((s) => s.code === 'HS300_ERP');
+  const zones = [];
+  if (!erp) return zones;
+  let run = null;
+  erp.points.forEach((p) => {
+    const hit = p.v != null && p.raw != null && p.v > CHEAP_PERCENTILE && p.raw > CHEAP_SPREAD;
+    if (hit) run = run ? { from: run.from, to: p.t } : { from: p.t, to: p.t };
+    else if (run) { zones.push(run); run = null; }
+  });
+  if (run) zones.push(run);
+  return zones;
+}
+
+// 用 timeToCoordinate 把区域两端投到像素，铺成整高的半透明色带；端点在视野外时用可见区间夹边。
+// 注意：v5.2 的 timeToCoordinate 原点 = 绘图区左沿（容器左沿 + 左价格轴宽），不是容器左沿；
+// 而 overlay 对齐容器，所以坐标必须加上绘图区偏移，夹边/每根像素也都用绘图区宽而非容器宽。
+function layoutRelBands() {
+  const layer = el('relBands');
+  const chart = S.relChart;
+  const zones = S.relZones || [];
+  if (!layer || !chart || !zones.length) { if (layer) layer.style.display = 'none'; return; }
+  const crEl = el('chartRel');
+  const ts = chart.timeScale();
+  const vr = ts.getVisibleRange();               // from/to 与 setData 同单位（秒）
+  // 取绘图列：LWC v5 用 table 布局，首行是「左价轴|绘图列|右价轴」，另有一行横跨整宽的时间轴。
+  // 要的是绘图列（非整宽行里最宽的那个），它相对容器的左偏移就是 timeToCoordinate 的原点 off。
+  const crW = crEl.clientWidth || 0;
+  let plot = null;
+  crEl.querySelectorAll('td').forEach((td) => {
+    const w = td.clientWidth;
+    if (w > 0 && w < crW - 1 && (!plot || w > plot.clientWidth)) plot = td;
+  });
+  const crRect = crEl.getBoundingClientRect();
+  const off = plot ? plot.getBoundingClientRect().left - crRect.left : 0;
+  const plotWidth = plot ? plot.clientWidth : (crEl.clientWidth || 0);
+  // 把信号条容器对齐到绘图区（避开左价格轴）：内部坐标即绘图区相对坐标，不用再补 off
+  layer.style.left = off + 'px';
+  layer.style.width = plotWidth + 'px';
+  // 放到利差副图正上方：主图 pane 高度 = 两 pane 分界，红条贴在其上方（顶完整个主图也会跟着它）
+  const panes = chart.panes ? chart.panes() : [];
+  const RIBBON_H = 7;
+  const p0h = panes.length >= 2 && panes[0] && panes[0].getHeight ? panes[0].getHeight() : 0;
+  layer.style.top = (p0h > 0 ? Math.max(p0h - RIBBON_H - 2, 0) : 2) + 'px';
+  // v5.2.0 没有 getBarSpacing，用可见逻辑区间根数反推绘图区像素/根
+  const lr = ts.getVisibleLogicalRange();
+  const perBar = lr && lr.to > lr.from ? plotWidth / (lr.to - lr.from) : 2;
+  const half = Math.max(perBar * 0.5, 1);
+  const edge = (t) => {                          // 时间戳(ms)→绘图区相对 x；出视野夹到 0/plotWidth
+    const c = ts.timeToCoordinate(t / 1000);
+    if (c !== null) return c;
+    if (!vr) return null;
+    return t / 1000 < vr.from ? 0 : (t / 1000 > vr.to ? plotWidth : null);
+  };
+  while (layer.children.length < zones.length) layer.appendChild(document.createElement('div')).className = 'band';
+  while (layer.children.length > zones.length) layer.removeChild(layer.lastChild);
+  layer.style.display = 'block';
+  zones.forEach((z, i) => {
+    const node = layer.children[i];
+    if (vr && (z.to / 1000 < vr.from || z.from / 1000 > vr.to)) { node.style.display = 'none'; return; }
+    const left0 = edge(z.from); const right0 = edge(z.to);
+    if (left0 === null || right0 === null) { node.style.display = 'none'; return; }
+    const left = Math.max(left0 - half, 0); const right = Math.min(right0 + half, plotWidth);
+    if (right <= left) { node.style.display = 'none'; return; }
+    node.style.display = 'block';
+    node.style.left = left + 'px';
+    node.style.width = (right - left) + 'px';
+  });
 }
 
 function drawRelations(data) {
@@ -740,6 +829,10 @@ function drawRelations(data) {
 
   S.relAligned = { dates, aligned };
   chart.timeScale().fitContent();
+  // 交集色带（性价比>98 且 利差>6）：区间在前端算，DOM 叠在 canvas 上随缩放重排
+  S.relZones = relCheapZones(data);
+  layoutRelBands();
+  requestAnimationFrame(layoutRelBands);
 }
 
 function hideRelTip() {

@@ -172,6 +172,18 @@ def test_relation_chart_enables_zoom_but_keeps_page_scroll(client):
     assert "handleScroll: false" not in page and "handleScale: false" not in page, "旧的完全禁拖要清干净"
 
 
+def test_relation_chart_computes_cheap_zones_on_frontend(client):
+    """交集区域（性价比>98 且 利差>6）在前端算：页面要有判据函数、阈值、色带容器。"""
+    page = client.get("/biga/").get_data(as_text=True)
+    assert "relCheapZones" in page and "layoutRelBands" in page
+    assert "CHEAP_PERCENTILE" in page and "CHEAP_SPREAD" in page
+    assert 'id="relBands"' in page and "relZones" in page
+    # 前端判交集依赖 ERP 序列的点同时带 v(分位) 与 raw(利差原值 %)
+    body = client.get("/biga/api/relations").get_json()
+    erp = next((s for s in body["series"] if s["code"] == "HS300_ERP"), None)
+    assert erp and erp["points"] and "raw" in erp["points"][0]
+
+
 def test_momentum_carries_span_returns_for_the_range_buttons(client):
     """周期按钮要在一次请求里就拿到全部区间的收益，不能靠前端再发 5 次回测。"""
     body = client.get("/biga/api/momentum?years=1").get_json()
