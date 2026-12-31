@@ -124,6 +124,20 @@ def test_momentum_last_episode_is_the_open_holding(client):
     assert {"code", "open_date", "days", "net_ret", "in_pool"} <= set(last)
 
 
+def test_momentum_marks_entry_and_exit_on_pool_assets(client):
+    """创业板指/纳指ETF 曲线上标进/出场：页面按 trades 画无字小三角（DOM 叠层），接口带方向和标的。"""
+    page = client.get("/biga/").get_data(as_text=True)
+    assert "marks: ['sz.399006', '513100_PX']" in page
+    assert 'id="momMarks"' in page and "layoutMomMarks" in page, "小三角走 DOM 叠层，不受 LWC marker 最小 12px 限制"
+    assert "text: '进'" not in page and "'arrowUp'" not in page, "不标文字、不用 LWC 自带大箭头"
+    body = client.get("/biga/api/momentum").get_json()
+    pool = {"sz.399006", "513100_PX"}
+    pool_trades = [tr for tr in body["trades"] if tr["code"] in pool]
+    assert pool_trades, "池内资产得有逐笔成交才能标进/出场"
+    assert {tr["side"] for tr in pool_trades} <= {"buy", "sell"}
+    assert any(tr["side"] == "buy" for tr in pool_trades), "至少一笔进场"
+
+
 def test_momentum_detail_flag_skips_the_heavy_blocks(client):
     body = client.get("/biga/api/momentum?detail=0").get_json()
     assert body["series"] == [] and body["episodes"] == [] and body["sensitivity"] == []

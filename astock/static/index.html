@@ -88,6 +88,13 @@
   .rel-zone-key { color: var(--dim); font-size: 11px; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
   .rel-zone-key::before { content: ''; width: 14px; height: 5px; border-radius: 2px;
     background: rgba(239,83,80,0.9); }
+  /* 双动量进/出场小三角：LWC 自带 marker 的箭头最小 12px 且带文字太挤，改成 DOM 叠在 canvas 上
+     (z-index 5 高于 canvas、pointer-events:none 不挡交互)，位置在 layoutMomMarks 里算 */
+  .mom-marks { position: absolute; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
+  .mom-marks i { position: absolute; width: 0; height: 0; border-left: 3px solid transparent;
+    border-right: 3px solid transparent; }
+  .mom-marks i.buy { border-bottom: 5px solid #ef5350; }
+  .mom-marks i.sell { border-top: 5px solid #3fb950; }
   .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 12px 3px;
     color: var(--dim); font-size: 11px; }
   .legend-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
@@ -255,6 +262,7 @@
       <div class="cards" id="momCards"></div>
     </details>
     <section class="chart-wrap">
+      <div class="mom-marks" id="momMarks"></div>
       <div id="chartMom"></div>
       <div class="legend" id="momLegend">—</div>
     </section>
@@ -289,6 +297,8 @@ const MOM_VIEWS = {
     defaultYears: 10,
     presets: () => S.meta?.presets || [],
     defaultPreset: 'optimized',
+    // 在这两条池内资产曲线上标逐笔进/出场（箭头），策略/国债不标
+    marks: ['sz.399006', '513100_PX'],
     series: [
       ['STRATEGY', '策略', '#e3b341', 2.5],
       ['sz.399006', '创业板指', '#58a6ff', 1.5],
@@ -318,7 +328,7 @@ const S = {
   meta: null, codes: [], relYears: 10,
   rel: null, relChart: null, relSeries: {}, relColors: {}, relZones: [],
   relAligned: null, relTip: false,
-  mom: {}, momTab: 'ashare', momChart: null, momSeries: {}, momYears: { ashare: 10, btc: 0 }, busy: false,
+  mom: {}, momTab: 'ashare', momChart: null, momSeries: {}, momMarks: [], momYears: { ashare: 10, btc: 0 }, busy: false,
   // 同一份响应来回切档位不重复下载：键是参数串，值是整个响应体
   relCache: new Map(), momCache: new Map(),
 };
@@ -915,6 +925,8 @@ function momChart() {
     crosshair: { mode: LWC.CrosshairMode.Normal },
   });
   chart.panes()[0].setStretchFactor(2);
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => layoutMomMarks());
+  window.addEventListener('resize', () => layoutMomMarks());
   S.momChart = chart;
   return chart;
 }
@@ -960,6 +972,43 @@ async function loadMomentum() {
   }
 }
 
+// 把小三角贴到各自的成交点：x 用 timeScale 映射（原点在绘图区左沿，要补左轴偏移），
+// y 用 series.priceToCoordinate（相对 pane 顶 = chart 顶）。随缩放/resize 重排。
+function layoutMomMarks() {
+  const layer = el('momMarks');
+  const chart = S.momChart;
+  const marks = S.momMarks || [];
+  if (!layer || !chart) return;
+  while (layer.children.length < marks.length) layer.appendChild(document.createElement('i'));
+  while (layer.children.length > marks.length) layer.removeChild(layer.lastChild);
+  if (!marks.length) return;
+  const crEl = el('chartMom');
+  const crW = crEl.clientWidth || 0;
+  // 绘图列 = 非整宽 td 里最宽的那个（同 layoutRelBands：整宽那行是时间轴，不是绘图区）
+  let plot = null;
+  crEl.querySelectorAll('td').forEach((td) => {
+    const w = td.clientWidth;
+    if (w > 0 && w < crW - 1 && (!plot || w > plot.clientWidth)) plot = td;
+  });
+  const off = plot ? plot.getBoundingClientRect().left - crEl.getBoundingClientRect().left : 0;
+  const ts = chart.timeScale();
+  const vr = ts.getVisibleRange();
+  marks.forEach((m, i) => {
+    const node = layer.children[i];
+    const series = S.momSeries[m.code];
+    const x = ts.timeToCoordinate(m.time);
+    const y = series ? series.priceToCoordinate(m.value) : null;
+    if (!vr || m.time < vr.from || m.time > vr.to || x === null || y === null) {
+      node.style.display = 'none';
+      return;
+    }
+    node.style.display = 'block';
+    node.className = m.side;
+    node.style.left = (off + x - 3) + 'px';                        // 三角宽 6px，水平居中
+    node.style.top = (y + (m.side === 'buy' ? 2 : -7)) + 'px';    // 进在点下方朝上、出在点上方朝下
+  });
+}
+
 function drawMomentum(data) {
   renderHolding(data);
   renderMomCards(data);
@@ -988,6 +1037,22 @@ function drawMomentum(data) {
     S.momSeries[item.code] = line;
   });
 
+  // 进场/出场标注：逐笔 trades 里挑出该标的的 buy/sell，落成曲线上方/下方的小三角。
+  // 日期必须命中该序列的点（窗口外或被裁掉的直接跳过），按 UTC 零点还原成秒。
+  const markCodes = new Set(momView().marks || []);
+  S.momMarks = [];
+  data.series.forEach((item) => {
+    if (!markCodes.has(item.code)) return;
+    const values = new Map(item.points.map((p) => [p.t / 1000, p.v]));
+    (data.trades || []).forEach((tr) => {
+      if (tr.code !== item.code || (tr.side !== 'buy' && tr.side !== 'sell')) return;
+      const time = Date.parse(tr.date + 'T00:00:00Z') / 1000;
+      if (values.has(time)) S.momMarks.push({ code: item.code, side: tr.side, time, value: values.get(time) });
+    });
+  });
+  layoutMomMarks();
+  requestAnimationFrame(layoutMomMarks);
+
   const dd = chart.addSeries(LWC.AreaSeries, {
     lineColor: '#ef5350', topColor: 'rgba(239,83,80,0)', bottomColor: 'rgba(239,83,80,0.35)',
     priceLineVisible: false, lastValueVisible: false,
@@ -1003,12 +1068,12 @@ function drawMomentum(data) {
     chart.panes()[1]?.setStretchFactor(0.4);
   };
   fitPanes();
-  requestAnimationFrame(fitPanes);
+  requestAnimationFrame(() => { fitPanes(); layoutMomMarks(); });
 
   chart.timeScale().fitContent();
   el('momLegend').innerHTML = specs
     .map(([code, name, color]) => `<span style="color:${color}">${name}</span>`)
-    .join(' · ') + ' · 下方面积＝策略回撤';
+    .join(' · ') + ' · 下方面积＝策略回撤' + (momView().marks ? ' · ▲/▼＝该标的进/出场' : '');
 }
 
 // 每个周期按钮后面直接写该区间收益，切换周期不用再去 KPI 卡里找「区间总收益」
